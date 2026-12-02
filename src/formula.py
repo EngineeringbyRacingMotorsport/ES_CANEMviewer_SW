@@ -6,7 +6,11 @@ numbers, names, + - * / ^, and the functions below. It is never run as code.
 """
 
 import ast
+import keyword
 import math
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from .schema import Schema
 
 
 class FormulaError(ValueError):
@@ -47,6 +51,84 @@ def names_used(text: str) -> set[str]:
     tree = parse(text)
     called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and id(node) not in called}
+
+
+@dataclass(frozen=True)
+class Formula:
+    """A formula with every name looked up"""
+
+    text: str
+    tree: ast.expr  # derived signals already replaced by their own formulas
+    inputs: dict[str, str]  # each signal it reads -> its message
+
+
+## Looks up every name of the formula: a signal, else a derived signal (given as
+## name -> formula), else a constant
+def resolve(text: str, schema: Schema, definitions: Mapping[str, str]) -> Formula:
+    inputs: dict[str, str] = {}
+    tree = _expand(parse(text), _signal_messages(schema), definitions, inputs, [])
+    return Formula(text, tree, inputs)
+
+
+## Refuses a name that can't be given to a derived signal
+def check_name(name: str, schema: Schema, taken: Iterable[str]) -> None:
+    if not name.isidentifier() or keyword.iskeyword(name):
+        raise FormulaError("El nom ha de ser una sola paraula, de lletres, números i _, sense començar per un número")
+    if name in _signal_messages(schema):
+        raise FormulaError(f"Ja hi ha un senyal anomenat {name}")
+    if name in FUNCTIONS or name in CONSTANTS:
+        raise FormulaError(f"{name} ja és una funció o una constant")
+    if name in taken:
+        raise FormulaError(f"Ja hi ha un derivat anomenat {name}")
+
+
+def _signal_messages(schema: Schema) -> dict[str, list[str]]:
+    res: dict[str, list[str]] = {}
+    for message_name, message in schema.Messages.items():
+        for signal_name in message.Signals:
+            res.setdefault(signal_name, []).append(message_name)
+    return res
+
+
+## Replaces derived names in `tree` by their formulas, noting the signals read
+## in `inputs`. `stack` holds the derived signals being expanded, outermost first.
+def _expand(
+    tree: ast.expr,
+    signals: dict[str, list[str]],
+    definitions: Mapping[str, str],
+    inputs: dict[str, str],
+    stack: list[str],
+) -> ast.expr:
+    def fail(message: str) -> FormulaError:
+        return FormulaError(f"{stack[-1]}: {message}" if stack else message)
+
+    class Expand(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.expr:
+            node.args = [self.visit(arg) for arg in node.args]  # not the function's name
+            return node
+
+        def visit_Name(self, node: ast.Name) -> ast.expr:
+            name = node.id
+            if name in signals:
+                messages = signals[name]
+                if len(messages) > 1:
+                    raise fail(f"{name} és a més d'un missatge ({', '.join(messages)})")
+                inputs[name] = messages[0]
+                return node
+            if name in definitions:
+                if name in stack:
+                    raise FormulaError("La fórmula es fa servir a si mateixa: "
+                                       + " → ".join(stack[stack.index(name):] + [name]))
+                try:
+                    inner = parse(definitions[name])
+                except FormulaError as err:
+                    raise FormulaError(f"{name}: {err}") from None
+                return _expand(inner, signals, definitions, inputs, stack + [name])
+            if name in CONSTANTS:
+                return node
+            raise fail(f"Nom desconegut: {name}")
+
+    return Expand().visit(tree)
 
 
 def _check(node: ast.expr) -> None:

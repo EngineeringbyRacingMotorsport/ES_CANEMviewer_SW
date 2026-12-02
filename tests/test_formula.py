@@ -6,7 +6,9 @@ Run from the project root: python -m tests.test_formula
 
 import ast
 from collections.abc import Callable
-from src.formula import FormulaError, names_used, parse
+from src.formula import FormulaError, check_name, names_used, parse, resolve
+from src.schema import get_schema
+from src.utils import unwrap
 
 
 def expect_error(fn: Callable[[], object], word: str) -> str:
@@ -51,6 +53,45 @@ def test_parse_empty():
 
 def test_names_used():
     assert names_used("sqrt(Pbat) + max(iVout, pi)") == {"Pbat", "iVout", "pi"}
+
+
+SCHEMA = unwrap(get_schema("EMXCAN.json"))
+
+
+def test_resolve_signals():
+    f = resolve("sqrt(iVout^2 + iIout^2)", SCHEMA, {})
+    assert f.inputs == {"iVout": "InverterTX", "iIout": "InverterTX"}
+
+
+def test_resolve_derived_and_constants():
+    f = resolve("Pbat / 1000 + pi", SCHEMA, {"Pbat": "iVout * iIout"})
+    assert f.inputs == {"iVout": "InverterTX", "iIout": "InverterTX"}
+    assert "Pbat" not in ast.unparse(f.tree)
+
+
+def test_resolve_unknown_name():
+    expect_error(lambda: resolve("iVout * nope", SCHEMA, {}), "nope")
+
+
+def test_resolve_loop():
+    expect_error(lambda: resolve("A", SCHEMA, {"A": "B + 1", "B": "A * 2"}), "A → B → A")
+
+
+def test_resolve_broken_definition_named():
+    expect_error(lambda: resolve("Pbat", SCHEMA, {"Pbat": "gone * 2"}), "Pbat")
+
+
+def test_resolve_ambiguous_signal():
+    schema = SCHEMA.model_copy(deep=True)
+    schema.Messages["HVDB"].Signals["iVout"] = schema.Messages["InverterTX"].Signals["iVout"]
+    err = expect_error(lambda: resolve("iVout", schema, {}), "InverterTX")
+    assert "HVDB" in err
+
+
+def test_check_name():
+    check_name("Pbat", SCHEMA, ["Other"])
+    for bad in ["iVout", "sqrt", "pi", "Other", "2x", "a b", "for", ""]:
+        expect_error(lambda bad=bad: check_name(bad, SCHEMA, ["Other"]), "")
 
 
 def main() -> None:
