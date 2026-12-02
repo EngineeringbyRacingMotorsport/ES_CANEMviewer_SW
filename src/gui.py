@@ -1,6 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -32,7 +33,7 @@ from .state import (
     get_samples_between,
 )
 from .derived import Derived, DerivedStore, default_path
-from .formula import Formula, FormulaError, is_discrete, read_window
+from .formula import CONSTANTS, FUNCTIONS, Formula, FormulaError, is_discrete, read_window
 from .utils import unwrap
 from can.typechecking import AutoDetectedConfig
 from collections.abc import Callable
@@ -368,15 +369,6 @@ class Graph:
         self.box = ttk.Labelframe(parent, text=f"Gràfic {number}", padding=4)
         self.tags = ttk.Frame(self.box)
         self.tags.pack(fill="x")
-        typing = ttk.Frame(self.box)
-        typing.pack(fill="x", pady=(3, 0))
-        ttk.Label(typing, text="ƒx").pack(side="left", padx=(2, 4))
-        self.entry = ttk.Entry(typing)
-        self.entry.pack(side="left", fill="x", expand=True)
-        self.entry.bind("<Return>", lambda _: self.typed())
-        self.entry.bind("<KP_Enter>", lambda _: self.typed())
-        self.entry.bind("<Key>", lambda _: self.show_error(None))
-        self.entry_error = ttk.Label(self.box, bootstyle="danger", wraplength=400)
         # Small requested size: the graph grows to fill its cell, never past it.
         # No layout engine: it nearly doubles the time of every redraw, so the
         # margins are fixed in pixels instead.
@@ -423,28 +415,6 @@ class Graph:
             else:
                 self.items = [DerivedLine(new) if item == DerivedLine(old) else item for item in self.items]
         self.rebuild()
-
-    def typed(self) -> None:
-        text = self.entry.get().strip()
-        if not text:
-            return
-        try:
-            self.store.resolve(text)
-        except FormulaError as err:
-            self.show_error(str(err))
-            return
-        self.entry.delete(0, "end")
-        self.show_error(None)
-        self.add(FormulaLine(text))
-
-    def show_error(self, message: str | None) -> None:
-        """The typed formula's error under the box, or none"""
-        self.entry.configure(bootstyle="danger" if message else "default")
-        if message:
-            self.entry_error["text"] = message
-            self.entry_error.pack(fill="x", after=self.entry.master)
-        else:
-            self.entry_error.pack_forget()
 
     def fit_margins(self) -> None:
         # Margins in screen points, so they hold at any display scaling
@@ -780,17 +750,90 @@ def open_derived_dialog(
     return saved[0] if saved else None
 
 
+SUGGESTIONS = 8  # rows of the list of names under the formula box
+FORMULA_OPERATORS = (("+", " + "), ("−", " - "), ("×", " * "), ("÷", " / "), ("^", "^"), ("(", "("), (")", ")"))
+
+
+def word_before(text: str, cursor: int) -> str:
+    """The name being typed just before the cursor, "" if none"""
+    match = re.search(r"[A-Za-z_][A-Za-z0-9_]*$", text[:cursor])
+    return match.group() if match else ""
+
+
+def attach_suggestions(entry: ttk.Entry, names: Callable[[], list[str]]) -> Callable[[], bool]:
+    """While a name is typed in `entry`, lists the `names` containing it (as the
+    signal tree's search does); ↑↓ and Enter or a click puts one in. Returns a
+    function that picks the selected one, False when the list isn't showing."""
+    popup = tk.Toplevel(entry)
+    popup.withdraw()
+    popup.overrideredirect(True)
+    listbox = tk.Listbox(popup, height=SUGGESTIONS, activestyle="none", exportselection=False)
+    listbox.pack(fill="both", expand=True)
+
+    def hide() -> None:
+        popup.withdraw()
+
+    def update(event: tk.Event) -> None:
+        if event.keysym in ("Up", "Down", "Return", "KP_Enter", "Escape"):
+            return
+        word = word_before(entry.get(), entry.index("insert")).lower()
+        found = [n for n in names() if word in n.lower()][:50] if word else []
+        if not found:
+            hide()
+            return
+        listbox.delete(0, "end")
+        listbox.insert("end", *found)
+        listbox.selection_set(0)
+        listbox.configure(height=min(len(found), SUGGESTIONS))
+        popup.geometry(f"{max(entry.winfo_width(), 200)}x{listbox.winfo_reqheight()}"
+                       f"+{entry.winfo_rootx()}+{entry.winfo_rooty() + entry.winfo_height()}")
+        popup.deiconify()
+        popup.lift()
+
+    def move(step: int) -> str | None:
+        if not popup.winfo_viewable():
+            return None
+        index = min(max((listbox.curselection() or (0,))[0] + step, 0), listbox.size() - 1)
+        listbox.selection_clear(0, "end")
+        listbox.selection_set(index)
+        listbox.see(index)
+        return "break"
+
+    def pick() -> bool:
+        if not popup.winfo_viewable() or not listbox.curselection():
+            return False
+        name = listbox.get(listbox.curselection()[0])
+        cursor = entry.index("insert")
+        start = cursor - len(word_before(entry.get(), cursor))
+        entry.delete(start, cursor)
+        entry.insert(start, name)
+        hide()
+        entry.focus_set()
+        return True
+
+    entry.bind("<KeyRelease>", update, add="+")
+    entry.bind("<Down>", lambda _: move(1))
+    entry.bind("<Up>", lambda _: move(-1))
+    entry.bind("<Escape>", lambda _: hide())
+    # Later, so a click on the list still lands before it's hidden
+    entry.bind("<FocusOut>", lambda _: entry.after(200, hide), add="+")
+    listbox.bind("<ButtonRelease-1>", lambda _: pick())
+    return pick
+
+
 def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callable[[], None]:
     """Fins a 4 gràfics amb els senyals triats a l'arbre de l'esquerra.
     Returns the function that redraws them."""
     schema = unwrap(get_schema())
 
-    top = ttk.Frame(parent_frame)
-    top.pack(fill="x", padx=5, pady=5)
-    left =ttk.Frame(parent_frame)
-    left.pack(side="left", fill="y", padx=5, pady=(0, 5))
+    # Left column: layout and window, the signal tree, and the formula under it;
+    # the graphs take all the rest, up to the tabs
+    left = ttk.Frame(parent_frame)
+    left.pack(side="left", fill="y", padx=5, pady=5)
+    top = ttk.Frame(left)
+    top.pack(fill="x", pady=(0, 5))
     area = ttk.Frame(parent_frame)
-    area.pack(side="left", fill="both", expand=True, padx=(0, 5), pady=(0, 5))
+    area.pack(side="left", fill="both", expand=True, padx=(0, 5), pady=5)
 
     graphs: list[Graph] = []
     active = [0]  # index of the graph signals are added to
@@ -799,6 +842,7 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         active[0] = index
         for i, graph in enumerate(graphs):
             graph.box.configure(bootstyle="primary" if i == index else "default")
+        formula_target["text"] = f"ƒx Gràfic {index + 1}:"
 
     store = DerivedStore(default_path(), schema)
     warning = store.load()
@@ -832,24 +876,91 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
     for icon in GRAPH_LAYOUTS:
         image = load_svg(icon, 24)
         button = ttk.Button(top, image=image, padding=(0, 0), cursor="hand2", command=lambda icon=icon: set_layout(icon))
-        button.pack(padx=5, side="left")
+        button.pack(padx=(0, 4), side="left")
         button.image = image  # keep a reference, or Tk drops the image
-    ttk.Label(top, text="Finestra:").pack(side="left", padx=(20, 5))
-    window = ttk.Spinbox(top, from_=1, to=600, increment=5, width=5, command=lambda: refresh(now=True))
+    ttk.Label(top, text="Finestra:").pack(side="left", padx=(6, 3))
+    window = ttk.Spinbox(top, from_=1, to=600, increment=5, width=4, command=lambda: refresh(now=True))
     window.set(10)
     window.pack(side="left")
     window.bind("<Return>", lambda _: refresh(now=True))
-    ttk.Label(top, text="s").pack(side="left", padx=5)
+    ttk.Label(top, text="s").pack(side="left", padx=(3, 0))
+
+    # Formula, under the tree: a formula typed here is drawn on the active graph.
+    # Packed at the bottom before the tree, so the tree takes the height left.
+    typing = ttk.Frame(left)
+    typing.pack(side="bottom", fill="x", pady=(5, 0))
+    formula_target = ttk.Label(typing, font=("TkDefaultFont", 10, "bold"))
+    formula_target.pack(anchor="w")
+    formula = ttk.Entry(typing)
+    formula.pack(fill="x", pady=(3, 5))
+    operators = ttk.Frame(typing)
+    operators.pack(fill="x")
+    adding = ttk.Frame(typing)
+    adding.pack(fill="x", pady=(5, 0))
+    # Under Afegeix; long messages wrap within the column
+    formula_error = ttk.Label(typing, bootstyle="danger", wraplength=290)
+
+    def show_error(message: str | None) -> None:
+        formula.configure(bootstyle="danger" if message else "default")
+        if message:
+            formula_error["text"] = f"⚠ {message}"
+            formula_error.pack(fill="x", pady=(5, 0))
+        else:
+            formula_error.pack_forget()
+
+    def insert(text: str, back: int = 0) -> None:
+        """Puts `text` at the cursor, which then goes `back` characters back"""
+        formula.insert("insert", text)
+        formula.icursor(formula.index("insert") - back)
+        formula.focus_set()
+        show_error(None)
+
+    def add_formula() -> None:
+        text = formula.get().strip()
+        if not text:
+            return
+        try:
+            store.resolve(text)
+        except FormulaError as err:
+            show_error(str(err))
+            return
+        formula.delete(0, "end")
+        show_error(None)
+        graphs[active[0]].add(FormulaLine(text))
+
+    # Same look and size as the layout buttons: plain buttons, symbols as big as their icons
+    ttk.Style().configure("Formula.TButton", font=("TkDefaultFont", 13), padding=(0, 0))
+    ttk.Style().configure("Formula.TMenubutton", font=("TkDefaultFont", 13, "italic"), padding=(6, 0))
+    for label, text in FORMULA_OPERATORS:
+        ttk.Button(operators, text=label, width=2, style="Formula.TButton", cursor="hand2",
+                   command=lambda text=text: insert(text)).pack(side="left", padx=(0, 3))
+    functions = tk.Menu(operators, tearoff=0)
+    for name in FUNCTIONS:
+        functions.add_command(label=f"{name}( )", command=lambda name=name: insert(f"{name}()", back=1))
+    functions.add_separator()
+    for name in CONSTANTS:
+        functions.add_command(label=name, command=lambda name=name: insert(name))
+    ttk.Menubutton(operators, text="ƒ", menu=functions, style="Formula.TMenubutton", cursor="hand2").pack(side="right")
+    ttk.Button(adding, text="Afegeix", command=add_formula, cursor="hand2").pack(fill="x")
+
+    pick = attach_suggestions(formula, lambda: list(dict.fromkeys([d.name for d in store.items()] + [
+        name for messages in signals.values() for names in messages.values() for name in names
+    ])))
+    formula.bind("<Return>", lambda _: None if pick() else add_formula())
+    formula.bind("<KP_Enter>", lambda _: None if pick() else add_formula())
+    formula.bind("<Key>", lambda event: show_error(None) if event.keysym not in ("Return", "KP_Enter") else None, add="+")
 
     # Signal tree: node -> message -> signal, filtered by the search box
     search = tk.StringVar()
     ttk.Entry(left, textvariable=search).pack(fill="x", pady=(0, 5))
-    tree = ttk.Treeview(left, columns=("unit",), selectmode="browse")
+    tree_frame = ttk.Frame(left)
+    tree_frame.pack(fill="both", expand=True)
+    tree = ttk.Treeview(tree_frame, columns=("unit",), selectmode="browse")
     tree.heading("#0", text="Senyal", anchor="w")
     tree.heading("unit", text="Unitat", anchor="w")
     tree.column("#0", width=230)
     tree.column("unit", width=60)
-    scroll = ttk.Scrollbar(left, orient="vertical", command=tree.yview)
+    scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=scroll.set)
     tree.pack(side="left", fill="y")
     scroll.pack(side="left", fill="y")
