@@ -8,17 +8,17 @@ import tempfile
 from pathlib import Path
 from src.dashboard import (
     DashboardStore, Dashboard, DerivedLine, FormulaLine, Place, RawLine, Tile,
-    fits, from_json, moved, resized, span, to_json,
+    default_dashboard, fits, from_json, moved, resized, span, to_json,
 )
 
 
 def test_places() -> None:
-    assert Place(0, 0, 4, 4).inside() and Place(3, 0, 1, 4).inside() and Place(0, 3, 4, 1).inside()
-    assert not Place(3, 3, 1, 2).inside() and not Place(-1, 0).inside() and not Place(0, 0, 0, 1).inside()
+    assert Place(0, 0, 5, 5).inside() and Place(4, 0, 1, 5).inside() and Place(0, 4, 5, 1).inside()
+    assert not Place(4, 4, 1, 2).inside() and not Place(-1, 0).inside() and not Place(0, 0, 0, 1).inside()
     gauge = Place(0, 0, 2, 2)
     assert fits(Place(0, 2, 2, 2), [gauge]) and fits(Place(2, 0, 1, 4), [gauge])
     assert not fits(Place(1, 1, 1, 1), [gauge])  # on the gauge
-    assert not fits(Place(1, 2, 1, 3), [gauge])  # off the grid
+    assert not fits(Place(1, 2, 1, 4), [gauge])  # off the grid
     assert span((3, 2), (1, 0)) == Place(1, 0, 3, 3)  # any two opposite corners
     assert moved(Place(0, 0, 2, 1), 2, 3) == Place(2, 3, 2, 1)
     assert resized(Place(1, 1, 1, 1), (3, 2)) == Place(1, 1, 3, 2)
@@ -32,6 +32,8 @@ def test_json_round_trip() -> None:
         Tile("Rellotge", Place(1, 2, 2, 2), [RawLine("FrontECU_M2", "FpDIGvel")], options={"min": 0, "max": 120}),
     ])
     assert from_json(to_json(dash)) == dash
+    full = {cell for tile in default_dashboard().tiles for cell in tile.place.cells()}
+    assert len(full) == 25 and from_json(to_json(default_dashboard())) == default_dashboard()  # fills the grid, no overlap
     for bad in (
         {**to_json(dash), "tiles": to_json(dash)["tiles"] + [to_json(dash)["tiles"][0]]},  # overlapping
         {**to_json(dash), "name": " "},

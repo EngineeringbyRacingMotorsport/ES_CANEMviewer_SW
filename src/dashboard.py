@@ -1,5 +1,5 @@
 """
-Dashboards of the Gràfics page: tiles (graphs and gauges) placed on a 4×4
+Dashboards of the Gràfics page: tiles (graphs and gauges) placed on a 5×5
 grid, each covering a rectangle of cells. Each user saves their own by name, in
 a file in their app-data folder.
 """
@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 from .userfile import app_data_dir, read_json, write_json
 
-GRID = 4  # cells per side
+GRID = 5  # cells per side
 FILE_VERSION = 1
 DEFAULT_NAME = "Per defecte"
 DEFAULT_WINDOW = 10  # s shown by graphs
@@ -103,9 +103,10 @@ class Dashboard:
 
 
 def default_dashboard() -> Dashboard:
-    """Four time graphs, 2×2, as the page first looked"""
+    """Four time graphs filling the grid, two by two; 5 cells don't split in
+    halves, so the first row and column get 3 and the others 2"""
     return Dashboard(DEFAULT_NAME, DEFAULT_WINDOW, [
-        Tile("Temps", Place(r, c, 2, 2)) for r in (0, 2) for c in (0, 2)
+        Tile("Temps", Place(r, c, rows, cols)) for r, rows in ((0, 3), (3, 2)) for c, cols in ((0, 3), (3, 2))
     ])
 
 

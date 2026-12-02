@@ -360,20 +360,22 @@ def last_value(formula: Formula, schema: Schema, at: int) -> float | None:
 
 
 class TileView:
-    """A tile of the dashboard: a frame with a title to drag, ⚙ and ✕ while
-    editing, and a corner to drag to resize it"""
+    """A tile of the dashboard: a frame with a title to drag it by; while
+    editing, its type and options beside the title, ✕, and a corner to drag to
+    resize it"""
 
     def __init__(self, parent: tk.Widget, tile: Tile, on_click: Callable[[], None], store: DerivedStore) -> None:
         self.kind, self.place, self.options = tile.kind, tile.place, dict(tile.options)
         self.items: list[GraphLine] = list(tile.inputs)
         self.x: GraphLine | None = tile.x
         self.store = store
-        self.box = ttk.Labelframe(parent, padding=4)
+        self.number, self.editing = 0, False
+        self.box = ttk.Labelframe(parent, padding=2)
         # The title row, as the frame's label: a child of the frame, so it's above it
         self.header = ttk.Frame(self.box)
-        self.title = ttk.Label(self.header, font=TILE_TITLE_FONT)
+        self.title = ttk.Label(self.header, font=TILE_TITLE_FONT, cursor="fleur")
         self.title.pack(side="left")
-        self.settings_button = ttk.Button(self.header, text="⚙", padding=(3, 0), bootstyle="secondary-outline", cursor="hand2")
+        self.settings = ttk.Frame(self.header)  # type and options, filled by the page
         self.close_button = ttk.Button(self.header, text="✕", padding=(3, 0), bootstyle="danger-outline", cursor="hand2")
         self.box.configure(labelwidget=self.header)
         self.grip = ttk.Label(self.box, text="◢", foreground="#808080", cursor="size_nw_se")
@@ -384,12 +386,16 @@ class TileView:
         return Tile(self.kind, self.place, list(self.items), self.x, dict(self.options))
 
     def set_number(self, number: int) -> None:
-        self.title["text"] = f"{number} · {self.kind}"
+        self.number = number
+        # While editing, the type shows in its dropdown beside the number
+        self.title["text"] = f"{number} ·" if self.editing else f"{number} · {self.kind}"
 
     def set_editing(self, editing: bool) -> None:
-        for button in (self.settings_button, self.close_button):
-            button.pack(side="left", padx=(4, 0)) if editing else button.pack_forget()
-        self.title.configure(cursor="fleur" if editing else "")
+        self.editing = editing
+        self.set_number(self.number)
+        # ✕ first: a narrow tile clips the end of its options, never ✕
+        for widget in (self.close_button, self.settings):
+            widget.pack(side="left", padx=(4, 0)) if editing else widget.pack_forget()
         if editing:
             self.grip.place(relx=1.0, rely=1.0, anchor="se")
             self.grip.lift()
@@ -486,8 +492,9 @@ class Graph(TileView):
     def fit_margins(self) -> None:
         # Margins in screen points, so they hold at any display scaling
         width, height = self.figure.get_size_inches() * 72
-        if width > 120 and height > 80:
-            self.figure.subplots_adjust(left=55 / width, right=1 - 8 / width, top=1 - 8 / height, bottom=38 / height)
+        # Left: tick values and the y label; top: legend and x label; bottom: tick values
+        if width > 80 and height > 50:
+            self.figure.subplots_adjust(left=40 / width, right=1 - 10 / width, top=1 - 14 / height, bottom=14 / height)
 
     def rebuild(self) -> None:
         """Lines, tags and axes for the current items; values come in draw()"""
@@ -498,19 +505,26 @@ class Graph(TileView):
             tag.destroy()
         self.axes.clear()
         self.axes.grid(True, alpha=0.3)
-        self.axes.set_xlabel("Temps (s)")
+        self.axes.tick_params(labelsize=7, length=2, pad=2)
+        # The x label goes top right, beside the legend, so the bottom keeps only
+        # the tick values; ×10ⁿ goes above the y tick values, clear of the legend
+        self.axes.xaxis.set_label_coords(1.0, 1.0)
+        self.axes.xaxis.label.set(ha="right", va="bottom", fontsize=7)
+        self.axes.yaxis.label.set_fontsize(7)
+        self.axes.yaxis.get_offset_text().set(fontsize=7, ha="right")
+        self.axes.set_xlabel("Temps (s)", loc="right")
         self.artists = []
         self.resolved = {}
         self.resolved_x = None
         if xy and self.x is not None:
             label, unit, formula, error = describe(self.x, self.store, schema)
             self.resolved_x = formula
-            self.axes.set_xlabel(f"{label} [{unit}]" if unit else label)
+            self.axes.set_xlabel(f"{label} [{unit}]" if unit else label, loc="right")
             self.add_tag(self.x, f"⚠ X: {label}" if error else f"X: {label}", error, self.remove_x)
         if not self.items:
             hint = ("Doble clic en un senyal per la X,\ni en un altre per la Y" if xy and self.x is None
                     else "Doble clic en un senyal,\no una fórmula a ƒx")
-            self.axes.text(0.5, 0.5, hint, ha="center", va="center", color="gray", transform=self.axes.transAxes)
+            self.axes.text(0.5, 0.5, hint, ha="center", va="center", color="gray", fontsize=8, transform=self.axes.transAxes)
             self.canvas.draw_idle()
             return
 
@@ -545,7 +559,9 @@ class Graph(TileView):
         # Large values (a power in W) show as ×10ⁿ, as their full digits don't
         # fit the fixed margin
         self.axes.ticklabel_format(axis="y", style="sci", scilimits=(-3, 4), useOffset=False)
-        self.axes.legend(loc="upper left", fontsize="small")
+        # One row above the plot, so it never hides a line
+        self.axes.legend(loc="lower left", bbox_to_anchor=(0, 1), ncol=len(self.items), fontsize=7, frameon=False,
+                         borderaxespad=0.1, borderpad=0, handlelength=1.2, handletextpad=0.4, columnspacing=0.8)
         if not xy and len(self.items) == 1 and isinstance(self.items[0], RawLine) and self.items[0] not in self.resolved:
             # A single labelled signal shows its labels (e.g. the phase I/P/T/R)
             signal = schema.Messages[self.items[0].message].Signals[self.items[0].signal]
@@ -1078,122 +1094,23 @@ TILE_GAP = 3  # px between tiles
 closing_checks: list[Callable[[], bool]] = []
 
 
-def open_tile_dialog(parent: tk.Misc, tile: Tile, names: Callable[[], list[str]],
-                     line_for: Callable[[str], GraphLine], check: Callable[[GraphLine], str | None]) -> Tile | None:
-    """⚙ of a tile: its type and that type's options. Returns the tile as
-    changed, None if cancelled."""
-    dialog = ttk.Toplevel(title="Quadre", transient=parent.winfo_toplevel(), resizable=(False, False))
-    frame = ttk.Frame(dialog, padding=12)
-    frame.pack(fill="both", expand=True)
-    kind = tk.StringVar(value=tile.kind)
-    ttk.Label(frame, text="Tipus").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=3)
-    ttk.Combobox(frame, textvariable=kind, values=KINDS, state="readonly", width=12).grid(row=0, column=1, sticky="w", pady=3)
-    options = ttk.Frame(frame)
-    options.grid(row=1, column=0, columnspan=2, sticky="w")
-
-    def text_of(value: object) -> str:
-        return f"{value:g}" if isinstance(value, (int, float)) else ""
-
-    x_text = tk.StringVar(value={RawLine: lambda l: l.signal, DerivedLine: lambda l: l.name,
-                                 FormulaLine: lambda l: l.text}[type(tile.x)](tile.x) if tile.x else "")
-    dots = tk.BooleanVar(value=bool(tile.options.get("dots")))
-    low = tk.StringVar(value=text_of(tile.options.get("min")))
-    high = tk.StringVar(value=text_of(tile.options.get("max")))
-    vertical = tk.BooleanVar(value=bool(tile.options.get("vertical")))
-    reach = tk.StringVar(value=text_of(tile.options.get("range", 180)))
-
-    def show_options(*_: object) -> None:
-        for widget in options.winfo_children():
-            widget.destroy()
-        rows: list[tuple[str, tk.Variable, str]] = {  # (label, variable, widget kind)
-            "X–Y": [("X", x_text, "x"), ("Només punts", dots, "check")],
-            "Rellotge": [("Mínim", low, "entry"), ("Màxim", high, "entry")],
-            "Barra": [("Mínim", low, "entry"), ("Màxim", high, "entry"), ("Vertical", vertical, "check")],
-            "Volant": [("Gir màxim ± (°)", reach, "entry")],
-        }.get(kind.get(), [])
-        for row, (label, variable, widget) in enumerate(rows):
-            if widget == "check":
-                ttk.Checkbutton(options, text=label, variable=variable).grid(row=row, column=1, sticky="w", pady=3)
-                continue
-            ttk.Label(options, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
-            entry = ttk.Entry(options, textvariable=variable, width=30 if widget == "x" else 10)
-            entry.grid(row=row, column=1, sticky="w", pady=3)
-            if widget == "x":
-                attach_suggestions(entry, names)
-        if kind.get() in ("Rellotge", "Barra"):
-            ttk.Label(options, text="En blanc: el rang del senyal, o 0 a 100", bootstyle="secondary").grid(
-                row=len(rows), column=0, columnspan=2, sticky="w")
-
-    kind.trace_add("write", show_options)
-    show_options()
-    error = ttk.Label(frame, bootstyle="danger", wraplength=360, justify="left")
-    error.grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
-    result: list[Tile] = []
-
-    def number(variable: tk.StringVar, label: str) -> float | None:
-        text = variable.get().strip().replace(",", ".")
-        if not text:
-            return None
-        try:
-            return float(text)
-        except ValueError:
-            raise ValueError(f"{label} ha de ser un número") from None
-
-    def save(*_: object) -> None:
-        new_kind, new_options, x = kind.get(), {}, None
-        try:
-            if new_kind == "X–Y":
-                new_options["dots"] = dots.get()
-                if x_text.get().strip():
-                    x = line_for(x_text.get().strip())
-                    if problem := check(x):
-                        raise ValueError(f"X: {problem}")
-            if new_kind in ("Rellotge", "Barra"):
-                bounds = {"min": number(low, "El mínim"), "max": number(high, "El màxim")}
-                new_options.update({k: v for k, v in bounds.items() if v is not None})
-                if None not in bounds.values() and bounds["min"] >= bounds["max"]:
-                    raise ValueError("El mínim ha de ser més petit que el màxim")
-            if new_kind == "Barra":
-                new_options["vertical"] = vertical.get()
-            if new_kind == "Volant":
-                new_options["range"] = number(reach, "El gir màxim") or 180
-                if new_options["range"] <= 0:
-                    raise ValueError("El gir màxim ha de ser més gran que 0")
-        except ValueError as err:
-            error["text"] = str(err)
-            return
-        # The inputs the new type can use: all of them on graphs, one on the rest
-        inputs = list(tile.inputs) if new_kind in GRAPH_KINDS else (tile.inputs or ([tile.x] if tile.x else []))[:1]
-        result.append(Tile(new_kind, tile.place, inputs, x, new_options))
-        dialog.destroy()
-
-    buttons = ttk.Frame(frame)
-    buttons.grid(row=3, column=0, columnspan=2, sticky="e", pady=(10, 0))
-    ttk.Button(buttons, text="Cancel·la", bootstyle="secondary", command=dialog.destroy).pack(side="right")
-    ttk.Button(buttons, text="D'acord", command=save).pack(side="right", padx=(0, 6))
-    dialog.bind("<Escape>", lambda _: dialog.destroy())
-    dialog.wait_visibility()  # a grab on a window not shown yet fails on Linux
-    dialog.grab_set()
-    dialog.wait_window()
-    return result[0] if result else None
-
-
 def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callable[[], None]:
-    """Dashboard: graphs and gauges on a 4×4 grid, of the signals chosen in the
+    """Dashboard: graphs and gauges on a 5×5 grid, of the signals chosen in the
     tree on the left; each user saves their own. Returns the function that
     redraws them."""
     schema = unwrap(get_schema())
     colours = ttk.Style().colors
     signal_messages = {name: message for messages in signals.values() for message, names in messages.items() for name in names}
 
-    # Left column: dashboards, editing and window, the signal tree, and the
-    # formula under it; the tiles take all the rest, up to the tabs
+    # Left column, each control under what it acts on: the dashboard (list,
+    # saving, editing), the graphs' window, the signals (search and tree), and
+    # the formula under them; the tiles take all the rest, up to the tabs
     left = ttk.Frame(parent_frame)
     left.pack(side="left", fill="y", padx=5, pady=5)
-    dash_row = ttk.Frame(left)
-    dash_row.pack(fill="x", pady=(0, 5))
+    board = ttk.Labelframe(left, text="Tauler", padding=6)
+    board.pack(fill="x")
     top = ttk.Frame(left)
-    top.pack(fill="x", pady=(0, 5))
+    top.pack(fill="x", pady=6)
     # Tiles are placed by fractions of the area, so what they ask for never
     # changes the size of the cells
     area = ttk.Frame(parent_frame)
@@ -1221,7 +1138,7 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         active[0] = view
         for v in views:
             v.box.configure(bootstyle="primary" if v is view else "default")
-        formula_target["text"] = f"ƒx {view.title['text']}:" if view else "ƒx"
+        formula_target["text"] = f"ƒx {view.number} · {view.kind}:" if view else "ƒx"
 
     def save_formula(graph: Graph, text: str) -> None:
         """💾 on a typed formula: saved, it becomes the derived signal on that graph"""
@@ -1230,11 +1147,19 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
             graph.replace(FormulaLine(text), DerivedLine(name))
 
     def make_view(tile: Tile) -> TileView:
+        def changed() -> None:
+            if view.kind == "X–Y":
+                fill_settings(view)  # its X may have been set or removed
+            refresh(now=True)
+
         if tile.kind in GRAPH_KINDS:
-            view: TileView = Graph(area, tile, lambda: activate(view), lambda: refresh(now=True), store, save_formula)
+            view: TileView = Graph(area, tile, lambda: activate(view), changed, store, save_formula)
         else:
-            view = ValueTile(area, tile, lambda: activate(view), lambda: refresh(now=True), store)
-        for widget in (view.title, view.header):
+            view = ValueTile(area, tile, lambda: activate(view), changed, store)
+        # The whole tile drags it, not just its title; a click that stays in its
+        # cell is still a click
+        drawing = view.canvas.get_tk_widget() if isinstance(view, Graph) else view.canvas
+        for widget in (view.title, view.header, view.box, drawing) + ((view.tags,) if isinstance(view, Graph) else ()):
             widget.bind("<ButtonPress-1>", lambda e: drag_start(e, "move", view), add="+")
             widget.bind("<B1-Motion>", drag_motion, add="+")
             widget.bind("<ButtonRelease-1>", drag_end, add="+")
@@ -1242,7 +1167,7 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         view.grip.bind("<B1-Motion>", drag_motion)
         view.grip.bind("<ButtonRelease-1>", drag_end)
         view.close_button.configure(command=lambda: remove_view(view))
-        view.settings_button.configure(command=lambda: edit_tile(view))
+        fill_settings(view)
         view.set_editing(editing[0])
         return view
 
@@ -1279,27 +1204,40 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         return min(max(row, 0), GRID - 1), min(max(col, 0), GRID - 1)
 
     def drag_start(event: tk.Event, mode: str, view: TileView | None = None) -> None:
-        if not editing[0]:
+        # Moving works any time; making and resizing tiles only while editing
+        if not editing[0] and mode != "move":
             return
         cell = cell_at(event.x_root, event.y_root)
-        drag.update(mode=mode, view=view, start=cell)
+        drag.update(mode=mode, view=view, start=cell, place=view.place if view else None, fits=True, swap=None)
         if view is not None:
             drag["grab"] = (cell[0] - view.place.row, cell[1] - view.place.col)
-        drag_motion(event)
+        else:
+            drag_motion(event)  # a click alone makes a 1×1 tile
 
     def drag_motion(event: tk.Event) -> None:
         if not drag:
             return
         row, col = cell_at(event.x_root, event.y_root)
         view = drag["view"]
+        others = [v for v in views if v is not view]
+        swap = None
         if drag["mode"] == "new":
             place = span(drag["start"], (row, col))
         elif drag["mode"] == "move":
             place = moved(view.place, row - drag["grab"][0], col - drag["grab"][1])
+            hit = [v for v in others if v.place.overlaps(place)]
+            if len(hit) == 1:
+                # Dropped on one tile: they swap, if that one fits where this was
+                back = moved(hit[0].place, view.place.row, view.place.col)
+                rest = [v.place for v in others if v is not hit[0]]
+                if fits(place, rest) and fits(back, rest + [place]):
+                    swap = (hit[0], back)
         else:
             place = resized(view.place, (row, col))
-        drag["place"] = place
-        drag["fits"] = fits(place, [v.place for v in views if v is not view])
+        if place == drag["place"] and drag["mode"] != "new" and "shown" not in drag:
+            return  # not moved off its cell yet: a click, not a drag
+        drag.update(place=place, swap=swap, shown=True,
+                    fits=swap is not None or fits(place, [v.place for v in others]))
         r, c, h, w = place.row / GRID, place.col / GRID, place.rows / GRID, place.cols / GRID
         for line, spot in zip(outline, (dict(relx=c, rely=r, relwidth=w), dict(relx=c, rely=r + h, relwidth=w, y=-3),
                                         dict(relx=c, rely=r, relheight=h), dict(relx=c + w, rely=r, relheight=h, x=-3))):
@@ -1313,16 +1251,18 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         drag_motion(event)
         for line in outline:
             line.place_forget()
-        mode, view, place, ok = drag["mode"], drag["view"], drag["place"], drag["fits"]
+        mode, view, place, ok, swap = drag["mode"], drag["view"], drag["place"], drag["fits"], drag["swap"]
         drag.clear()
-        if not ok:
-            return  # the tile goes back where it was
+        if not ok or (view is not None and place == view.place):
+            return  # the tile goes back where it was, or never left
         if mode == "new":
             view = make_view(Tile("Temps", place))
             views.append(view)
             active[0] = view
         else:
             view.place = place
+            if swap is not None:
+                swap[0].place = swap[1]
         layout()
         refresh(now=True)
 
@@ -1331,18 +1271,117 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         view.box.destroy()
         layout()
 
-    def edit_tile(view: TileView) -> None:
-        names = lambda: list(dict.fromkeys([d.name for d in store.items()] + list(signal_messages)))
-        tile = open_tile_dialog(parent_frame, view.model(), names, line_for, check)
-        if tile is None:
+    def change_kind(view: TileView, kind: str) -> None:
+        if kind == view.kind:
             return
-        new = make_view(tile)
+        tile = view.model()
+        # The inputs the new type can use: all of them on graphs, one on the rest
+        inputs = tile.inputs if kind in GRAPH_KINDS else (tile.inputs or ([tile.x] if tile.x else []))[:1]
+        new = make_view(Tile(kind, tile.place, list(inputs), tile.x if kind == "X–Y" else None, tile.options))
         views[views.index(view)] = new
         view.box.destroy()
         if active[0] is view:
             active[0] = new
         layout()
         refresh(now=True)
+
+    def fill_settings(view: TileView) -> None:
+        """The tile's type dropdown and its type's options, beside its title while
+        editing. Each change applies at once: a choice when made, a typed value
+        on Enter or when leaving the box."""
+        frame = view.settings
+        for widget in frame.winfo_children():
+            widget.destroy()
+        kind = ttk.Combobox(frame, values=KINDS, state="readonly", width=7, style="Tile.TCombobox")
+        kind.set(view.kind)
+        kind.pack(side="left")
+        kind.bind("<<ComboboxSelected>>", lambda _: change_kind(view, kind.get()))
+        warning = ttk.Label(frame, text="⚠", bootstyle="danger")  # shown while a typed value can't be used
+        tip = ttk.ToolTip(warning, text="")
+
+        def apply(change: Callable[[], bool]) -> None:
+            """Runs `change`, which returns whether anything changed and raises
+            ValueError for a value it can't use"""
+            try:
+                if not change():
+                    warning.pack_forget()
+                    return
+            except ValueError as err:
+                tip.text = str(err)
+                warning.pack(side="left", padx=(4, 0))
+                return
+            warning.pack_forget()
+            view.rebuild()
+            refresh(now=True)
+
+        def set_options(changes: dict) -> bool:
+            new = {k: v for k, v in {**view.options, **changes}.items() if v is not None}
+            if new == view.options:
+                return False
+            view.options = new
+            return True
+
+        def field(label: str, value: object, width: int, change: Callable[[], bool], hint: str = "") -> ttk.Entry:
+            ttk.Label(frame, text=label).pack(side="left", padx=(4, 2))
+            box = ttk.Entry(frame, width=width, style="Tile.TEntry")
+            box.insert(0, f"{value:g}" if isinstance(value, (int, float)) else str(value or ""))
+            box.pack(side="left")
+            for sequence in ("<Return>", "<KP_Enter>", "<FocusOut>"):
+                box.bind(sequence, lambda _: apply(change), add="+")
+            if hint:
+                ttk.ToolTip(box, text=hint)
+            return box
+
+        def toggle(label: str, key: str) -> None:
+            value = tk.BooleanVar(value=bool(view.options.get(key)))
+            ttk.Checkbutton(frame, text=label, variable=value,
+                            command=lambda: apply(lambda: set_options({key: value.get()}))).pack(side="left", padx=(4, 0))
+
+        def number(box: ttk.Entry) -> float | None:
+            text = box.get().strip().replace(",", ".")
+            try:
+                return float(text) if text else None
+            except ValueError:
+                raise ValueError(f"«{text}» no és un número") from None
+
+        if view.kind in ("Rellotge", "Barra"):
+            def bounds() -> bool:
+                low, high = number(boxes[0]), number(boxes[1])
+                if low is not None and high is not None and low >= high:
+                    raise ValueError("El mínim ha de ser més petit que el màxim")
+                return set_options({"min": low, "max": high})
+
+            hint = "En blanc: el rang del senyal al DBC, o 0 a 100"
+            boxes = [field("Mín", view.options.get("min"), 4, bounds, hint),
+                     field("Màx", view.options.get("max"), 4, bounds, hint)]
+        if view.kind == "Barra":
+            toggle("Vertical", "vertical")
+        if view.kind == "Volant":
+            def reach() -> bool:
+                value = number(turn) or 180
+                if value <= 0:
+                    raise ValueError("El gir ha de ser més gran que 0")
+                return set_options({"range": value})
+
+            turn = field("±", view.options.get("range", 180), 4, reach, "Gir màxim, en graus")
+            ttk.Label(frame, text="°").pack(side="left")
+        if view.kind == "X–Y":
+            def set_x() -> bool:
+                text = x.get().strip()
+                line = line_for(text) if text else None
+                if line is not None and (problem := check(line)):
+                    raise ValueError(problem)
+                if line == view.x:
+                    return False
+                view.x = line
+                return True
+
+            shown = {RawLine: lambda l: l.signal, DerivedLine: lambda l: l.name, FormulaLine: lambda l: l.text}
+            x = field("X", shown[type(view.x)](view.x) if view.x else "", 12, set_x, "Senyal, derivat o fórmula de l'eix X")
+            pick = attach_suggestions(x, lambda: list(dict.fromkeys([d.name for d in store.items()] + list(signal_messages))))
+            for sequence in ("<Return>", "<KP_Enter>"):
+                x.bind(sequence, lambda _: None if pick() else apply(set_x))  # Enter on the list only picks
+            toggle("Punts", "dots")
 
     def line_for(text: str) -> GraphLine:
         """What a name typed for X is: a derived signal, a received signal, or a formula"""
@@ -1357,7 +1396,7 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
 
     def toggle_editing() -> None:
         editing[0] = not editing[0]
-        edit_button.configure(text="✓ Fet" if editing[0] else "✎ Edita",
+        edit_button.configure(text="✓ Fet" if editing[0] else "✎ Edita el tauler",
                               bootstyle="primary" if editing[0] else "primary-outline")
         for view in views:
             view.set_editing(editing[0])
@@ -1451,19 +1490,23 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         names = dashboards.names()
         show(unwrap(dashboards.get(names[0])) if names else default_dashboard())
 
-    chooser = ttk.Combobox(dash_row, state="readonly", width=10)
-    chooser.pack(side="left", fill="x", expand=True)
+    chooser = ttk.Combobox(board, state="readonly", width=10)
+    chooser.pack(fill="x")
     chooser.bind("<<ComboboxSelected>>", choose)
-    ttk.Button(dash_row, text="🗑", padding=(4, 0), bootstyle="danger-outline", cursor="hand2", command=delete).pack(side="right", padx=(4, 0))
-    ttk.Button(dash_row, text="Desa com…", padding=(4, 0), bootstyle="secondary-outline", cursor="hand2", command=save_as).pack(side="right", padx=(4, 0))
-    ttk.Button(dash_row, text="Desa", padding=(4, 0), bootstyle="secondary-outline", cursor="hand2", command=save).pack(side="right", padx=(4, 0))
-    edit_button = ttk.Button(top, text="✎ Edita", bootstyle="primary-outline", cursor="hand2", command=toggle_editing)
-    edit_button.pack(side="left")
+    saving = ttk.Frame(board)
+    saving.pack(fill="x", pady=5)
+    for text, style, command, grow in (("💾 Desa", "secondary-outline", save, True), ("Desa com…", "secondary-outline", save_as, True),
+                                        ("🗑", "danger-outline", delete, False)):
+        button = ttk.Button(saving, text=text, padding=(4, 2), bootstyle=style, cursor="hand2", command=command)
+        button.pack(side="left", fill="x", expand=grow, padx=(0, 0 if text == "🗑" else 4))
+    ttk.ToolTip(button, text="Esborra aquest tauler")
+    edit_button = ttk.Button(board, text="✎ Edita el tauler", bootstyle="primary-outline", cursor="hand2", command=toggle_editing)
+    edit_button.pack(fill="x")
+    ttk.Label(top, text="Finestra dels gràfics").pack(side="left")
     ttk.Label(top, text="s").pack(side="right", padx=(3, 0))
     window = ttk.Spinbox(top, from_=1, to=600, increment=5, width=4, command=lambda: refresh(now=True))
     window.pack(side="right")
     window.bind("<Return>", lambda _: refresh(now=True))
-    ttk.Label(top, text="Finestra:").pack(side="right", padx=(6, 3))
 
     # Formula, under the tree: a formula typed here is drawn on the active tile.
     # Packed at the bottom before the tree, so the tree takes the height left.
@@ -1518,6 +1561,9 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
     # Same look and size as the other small buttons: symbols as big as icons
     ttk.Style().configure("Formula.TButton", font=("TkDefaultFont", 13), padding=(0, 0))
     ttk.Style().configure("Formula.TMenubutton", font=("TkDefaultFont", 13, "italic"), padding=(6, 0))
+    # Low boxes in the tiles' title rows, so the rows stay thin
+    ttk.Style().configure("Tile.TEntry", padding=(3, 0))
+    ttk.Style().configure("Tile.TCombobox", padding=(3, 0))
     for label, text in FORMULA_OPERATORS:
         ttk.Button(operators, text=label, width=2, style="Formula.TButton", cursor="hand2",
                    command=lambda text=text: insert(text)).pack(side="left", padx=(0, 3))
@@ -1536,14 +1582,35 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
     formula.bind("<Key>", lambda event: show_error(None) if event.keysym not in ("Return", "KP_Enter") else None, add="+")
 
     # Signal tree: node -> message -> signal, filtered by the search box
+    found = ttk.Labelframe(left, text="Senyals", padding=6)
+    found.pack(fill="both", expand=True)
     search = tk.StringVar()
-    ttk.Entry(left, textvariable=search).pack(fill="x", pady=(0, 5))
-    tree_frame = ttk.Frame(left)
+    searching = ttk.Frame(found)
+    searching.pack(fill="x", pady=(0, 5))
+    ttk.Label(searching, text="🔍").pack(side="left", padx=(0, 4))
+    search_box = ttk.Entry(searching, textvariable=search)
+    search_box.pack(side="left", fill="x", expand=True)
+    # What the box is for, in grey while it's empty and not being typed in
+    search_hint = ttk.Label(search_box, text="Cerca un senyal…", foreground="#9A9A9A", cursor="xterm")
+    search_hint.bind("<Button-1>", lambda _: search_box.focus_set())
+
+    def show_search_hint(*_: object) -> None:
+        # Tk's own focus query: focus_get() fails while a dropdown list is open
+        if search.get() or search_box.tk.call("focus") == str(search_box):
+            search_hint.place_forget()
+        else:
+            search_hint.place(x=6, rely=0.5, anchor="w")
+
+    for sequence in ("<FocusIn>", "<FocusOut>"):
+        search_box.bind(sequence, show_search_hint, add="+")
+    search.trace_add("write", show_search_hint)
+    show_search_hint()
+    tree_frame = ttk.Frame(found)
     tree_frame.pack(fill="both", expand=True)
     tree = ttk.Treeview(tree_frame, columns=("unit",), selectmode="browse")
     tree.heading("#0", text="Senyal", anchor="w")
     tree.heading("unit", text="Unitat", anchor="w")
-    tree.column("#0", width=230)
+    tree.column("#0", width=216)  # the box around it takes the rest of the column's old width
     tree.column("unit", width=60)
     scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=scroll.set)
