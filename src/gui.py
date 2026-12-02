@@ -2,6 +2,7 @@ from datetime import datetime
 from pathlib import Path
 import os
 import sqlite3
+import sys
 import time
 
 import tkinter as tk
@@ -498,6 +499,9 @@ class Graph:
             self.artists.append(line)
             self.add_tag(item, f"⚠ {tag}" if error else tag, error)
         self.axes.set_ylabel(", ".join(units))
+        # Large values (a power in W) show as ×10ⁿ, as their full digits don't
+        # fit the fixed margin
+        self.axes.ticklabel_format(axis="y", style="sci", scilimits=(-3, 4), useOffset=False)
         self.axes.legend(loc="upper left", fontsize="small")
         if len(self.items) == 1 and isinstance(self.items[0], RawLine):
             # A single labelled signal shows its labels (e.g. the phase I/P/T/R)
@@ -714,6 +718,60 @@ class Playback:
             draw()
 
 
+DERIVED_NODE = "derivats"  # tree iid of the Derivats node
+DERIVED_PREFIX = "derived:"  # tree iid prefix of each derived signal
+
+
+def open_derived_dialog(
+    parent: tk.Misc, store: DerivedStore, existing: Derived | None = None, formula: str = ""
+) -> str | None:
+    """Dialog to make a derived signal, or edit `existing`. Returns the name
+    saved, None if cancelled."""
+    dialog = ttk.Toplevel(title="Senyal derivat", transient=parent.winfo_toplevel(), resizable=(False, False))
+    frame = ttk.Frame(dialog, padding=12)
+    frame.pack(fill="both", expand=True)
+    entries = []
+    for row, (label, value, width) in enumerate([
+        ("Nom", existing.name if existing else "", 20),
+        ("Fórmula", existing.formula if existing else formula, 45),
+        ("Unitat", existing.unit if existing else "", 10),
+    ]):
+        ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+        entry = ttk.Entry(frame, width=width)
+        entry.insert(0, value)
+        entry.grid(row=row, column=1, sticky="w", pady=3)
+        entries.append(entry)
+    name_entry, formula_entry, unit_entry = entries
+    error = ttk.Label(frame, bootstyle="danger", wraplength=420, justify="left")
+    error.grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+    if existing is not None:
+        error["text"] = store.error(existing.name) or ""
+
+    saved: list[str] = []
+
+    def save(*_: object) -> None:
+        item = Derived(name_entry.get().strip(), formula_entry.get().strip(), unit_entry.get().strip())
+        try:
+            store.save(item, existing.name if existing else None)
+        except FormulaError as err:
+            error["text"] = str(err)
+            return
+        saved.append(item.name)
+        dialog.destroy()
+
+    buttons = ttk.Frame(frame)
+    buttons.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
+    ttk.Button(buttons, text="Cancel·la", bootstyle="secondary", command=dialog.destroy).pack(side="right")
+    ttk.Button(buttons, text="Desa", command=save).pack(side="right", padx=(0, 6))
+    dialog.bind("<Return>", save)
+    dialog.bind("<KP_Enter>", save)
+    dialog.bind("<Escape>", lambda _: dialog.destroy())
+    name_entry.focus_set()
+    dialog.grab_set()
+    dialog.wait_window()
+    return saved[0] if saved else None
+
+
 def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callable[[], None]:
     """Fins a 4 gràfics amb els senyals triats a l'arbre de l'esquerra.
     Returns the function that redraws them."""
@@ -740,7 +798,10 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         parent_frame.after_idle(lambda: messagebox.showwarning("Senyals derivats", warning))
 
     def save_formula(graph: Graph, text: str) -> None:
-        pass
+        """💾 on a typed formula: saved, it becomes the derived signal on that graph"""
+        name = open_derived_dialog(parent_frame, store, formula=text)
+        if name is not None:
+            graph.replace(FormulaLine(text), DerivedLine(name))
 
     graphs.extend(
         Graph(area, i + 1, lambda i=i: activate(i), lambda: refresh(now=True), store, save_formula) for i in range(4)
@@ -785,9 +846,21 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
     tree.pack(side="left", fill="y")
     scroll.pack(side="left", fill="y")
 
+    tree.tag_configure("broken", foreground="gray")
+
     def populate(*_: object) -> None:
+        was_open = tree.exists(DERIVED_NODE) and tree.item(DERIVED_NODE, "open")
         tree.delete(*tree.get_children())
         query = search.get().strip().lower()
+        # Derived signals first, always there so new ones can be made from it
+        tree.insert("", "end", iid=DERIVED_NODE, text="Derivats", open=bool(query) or was_open)
+        for derived in store.items():
+            if query and query not in derived.name.lower():
+                continue
+            broken = store.error(derived.name) is not None
+            tree.insert(DERIVED_NODE, "end", iid=DERIVED_PREFIX + derived.name,
+                        text=f"⚠ {derived.name}" if broken else derived.name,
+                        values=(derived.unit,), tags=("broken",) if broken else ())
         for node, messages in signals.items():
             node_id = None
             for message, names in messages.items():
@@ -803,12 +876,61 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
 
     def on_double_click(_: tk.Event) -> None:
         selection = tree.selection()
-        if selection and "." in selection[0]:
+        if not selection:
+            return
+        if selection[0].startswith(DERIVED_PREFIX):
+            name = selection[0].removeprefix(DERIVED_PREFIX)
+            error = store.error(name)
+            if error:
+                messagebox.showerror("Senyal derivat", f"{name} no es pot dibuixar: {error}", parent=parent_frame)
+            else:
+                graphs[active[0]].add(DerivedLine(name))
+        elif "." in selection[0]:
             message, name = selection[0].split(".", 1)
             graphs[active[0]].add(RawLine(message, name))
 
+    def new_derived() -> None:
+        if open_derived_dialog(parent_frame, store) is not None:
+            tree.item(DERIVED_NODE, open=True)
+
+    def delete_derived(name: str) -> None:
+        if not messagebox.askyesno("Esborrar", f"Vols esborrar {name}?", parent=parent_frame):
+            return
+        try:
+            store.delete(name)
+        except FormulaError as err:
+            messagebox.showerror("Esborrar", str(err), parent=parent_frame)
+
+    def on_right_click(event: tk.Event) -> None:
+        row = tree.identify_row(event.y)
+        menu = tk.Menu(tree, tearoff=0)
+        if row == DERIVED_NODE:
+            menu.add_command(label="Nou…", command=new_derived)
+        elif row.startswith(DERIVED_PREFIX):
+            name = row.removeprefix(DERIVED_PREFIX)
+            menu.add_command(label="Edita…", command=lambda: open_derived_dialog(parent_frame, store, store.get(name)))
+            menu.add_command(label="Esborra", command=lambda: delete_derived(name))
+        else:
+            return
+        tree.selection_set(row)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def on_store_change(old: str | None, new: str | None) -> None:
+        for graph in graphs:
+            graph.on_store_change(old, new)
+        populate()
+        refresh(now=True)
+
     search.trace_add("write", populate)
     tree.bind("<Double-1>", on_double_click)
+    tree.bind("<Button-3>", on_right_click)
+    if sys.platform == "darwin":
+        tree.bind("<Button-2>", on_right_click)
+        tree.bind("<Control-Button-1>", on_right_click)
+    store.listeners.append(on_store_change)
     populate()
 
     paused_until = [0.0]  # monotonic time before which the timer skips redraws
