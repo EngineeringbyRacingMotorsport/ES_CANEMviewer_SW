@@ -30,9 +30,12 @@ from .state import (
     get_phase_changes,
     get_samples_between,
 )
+from .derived import Derived, DerivedStore, default_path
+from .formula import Formula, FormulaError, is_discrete, read_window
 from .utils import unwrap
 from can.typechecking import AutoDetectedConfig
 from collections.abc import Callable
+from dataclasses import dataclass
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
@@ -320,16 +323,59 @@ GRAPH_LAYOUTS = {
 }
 
 
+@dataclass(frozen=True)
+class RawLine:
+    """A signal as received"""
+
+    message: str
+    signal: str
+
+
+@dataclass(frozen=True)
+class DerivedLine:
+    """A saved derived signal, by name"""
+
+    name: str
+
+
+@dataclass(frozen=True)
+class FormulaLine:
+    """A formula typed on the graph"""
+
+    text: str
+
+
+GraphLine = RawLine | DerivedLine | FormulaLine
+TAG_FORMULA_CHARS = 30  # longer typed formulas are shortened in their tag
+
+
 class Graph:
-    """One graph of the Gràfics page, with the signals it shows"""
+    """One graph of the Gràfics page, with the lines it shows"""
 
     def __init__(
-        self, parent: tk.Widget, number: int, on_click: Callable[[], None], on_change: Callable[[], None]
+        self,
+        parent: tk.Widget,
+        number: int,
+        on_click: Callable[[], None],
+        on_change: Callable[[], None],
+        store: DerivedStore,
+        on_save: Callable[["Graph", str], None],
     ) -> None:
-        self.on_change = on_change  # redraws the values after the signals change
+        self.on_change = on_change  # redraws the values after the lines change
+        self.store = store
+        self.on_save = on_save  # saves a typed formula as a derived signal
         self.box = ttk.Labelframe(parent, text=f"Gràfic {number}", padding=4)
         self.tags = ttk.Frame(self.box)
         self.tags.pack(fill="x")
+        typing = ttk.Frame(self.box)
+        typing.pack(fill="x", pady=(3, 0))
+        ttk.Label(typing, text="ƒx").pack(side="left", padx=(2, 4))
+        self.entry = ttk.Entry(typing)
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.entry.bind("<Return>", lambda _: self.typed())
+        self.entry.bind("<KP_Enter>", lambda _: self.typed())
+        self.entry.bind("<Key>", lambda _: self.show_error(None))
+        self.entry_error = ttk.Label(self.box, bootstyle="danger", wraplength=400)
         # Small requested size: the graph grows to fill its cell, never past it.
         # No layout engine: it nearly doubles the time of every redraw, so the
         # margins are fixed in pixels instead.
@@ -338,23 +384,66 @@ class Graph:
         self.canvas = FigureCanvasTkAgg(self.figure, master=self.box)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         self.canvas.mpl_connect("resize_event", lambda _: self.fit_margins())
-        self.signals: list[tuple[str, str]] = []  # (message, signal)
-        self.lines: list = []
+        self.items: list[GraphLine] = []
+        self.artists: list = []  # the matplotlib line of each item
+        self.resolved: dict[GraphLine, Formula | FormulaError] = {}  # for formula lines
         self.drawn: tuple[int, int, int] | None = None  # (start, end, newest) last drawn
         for widget in (self.box, self.canvas.get_tk_widget()):
             widget.bind("<Button-1>", lambda _: on_click(), add="+")
         self.rebuild()
 
-    def add(self, message: str, signal: str) -> None:
-        if (message, signal) not in self.signals:
-            self.signals.append((message, signal))
+    def add(self, item: GraphLine) -> None:
+        if item not in self.items:
+            self.items.append(item)
             self.rebuild()
             self.on_change()
 
-    def remove(self, key: tuple[str, str]) -> None:
-        self.signals.remove(key)
+    def remove(self, item: GraphLine) -> None:
+        self.items.remove(item)
         self.rebuild()
         self.on_change()
+
+    def replace(self, old: GraphLine, new: GraphLine) -> None:
+        if old not in self.items:
+            return
+        if new in self.items:
+            self.items.remove(old)
+        else:
+            self.items[self.items.index(old)] = new
+        self.rebuild()
+        self.on_change()
+
+    def on_store_change(self, old: str | None, new: str | None) -> None:
+        """A derived signal was added, edited, renamed (old -> new) or deleted
+        (new is None); typed formulas using it may now draw or not"""
+        if old is not None and old != new:
+            if new is None:
+                self.items = [item for item in self.items if item != DerivedLine(old)]
+            else:
+                self.items = [DerivedLine(new) if item == DerivedLine(old) else item for item in self.items]
+        self.rebuild()
+
+    def typed(self) -> None:
+        text = self.entry.get().strip()
+        if not text:
+            return
+        try:
+            self.store.resolve(text)
+        except FormulaError as err:
+            self.show_error(str(err))
+            return
+        self.entry.delete(0, "end")
+        self.show_error(None)
+        self.add(FormulaLine(text))
+
+    def show_error(self, message: str | None) -> None:
+        """The typed formula's error under the box, or none"""
+        self.entry.configure(bootstyle="danger" if message else "default")
+        if message:
+            self.entry_error["text"] = message
+            self.entry_error.pack(fill="x", after=self.entry.master)
+        else:
+            self.entry_error.pack_forget()
 
     def fit_margins(self) -> None:
         # Margins in screen points, so they hold at any display scaling
@@ -363,7 +452,7 @@ class Graph:
             self.figure.subplots_adjust(left=55 / width, right=1 - 8 / width, top=1 - 8 / height, bottom=38 / height)
 
     def rebuild(self) -> None:
-        """Lines, tags and axes for the current signals; values come in draw()"""
+        """Lines, tags and axes for the current items; values come in draw()"""
         schema = unwrap(get_schema())
         self.drawn = None
         for tag in self.tags.winfo_children():
@@ -371,42 +460,81 @@ class Graph:
         self.axes.clear()
         self.axes.grid(True, alpha=0.3)
         self.axes.set_xlabel("Temps (s)")
-        self.lines = []
-        if not self.signals:
-            self.axes.text(0.5, 0.5, "Tria el gràfic i fes doble clic en un senyal", ha="center",
-                           va="center", color="gray", transform=self.axes.transAxes)
+        self.artists = []
+        self.resolved = {}
+        if not self.items:
+            self.axes.text(0.5, 0.5, "Tria el gràfic i fes doble clic en un senyal,\no escriu una fórmula a ƒx",
+                           ha="center", va="center", color="gray", transform=self.axes.transAxes)
             self.canvas.draw_idle()
             return
 
         units: list[str] = []
-        for message, name in self.signals:
-            signal = schema.Messages[message].Signals[name]
-            label = f"{name} [{signal.Unit}]" if signal.Unit else name
+        for item in self.items:
+            unit, error, discrete = "", None, False
+            match item:
+                case RawLine(message, name):
+                    signal = schema.Messages[message].Signals[name]
+                    unit, discrete, tag, label = signal.Unit, signal.discrete, name, name
+                case DerivedLine(name):
+                    derived = self.store.get(name)
+                    unit, tag, label = derived.unit if derived else "", name, name
+                case FormulaLine(text):
+                    tag = text if len(text) <= TAG_FORMULA_CHARS else text[: TAG_FORMULA_CHARS - 1] + "…"
+                    label = text
+            if not isinstance(item, RawLine):
+                try:
+                    formula = self.store.resolve(item.name if isinstance(item, DerivedLine) else item.text)
+                    self.resolved[item] = formula
+                    discrete = is_discrete(formula, schema)
+                except FormulaError as err:
+                    self.resolved[item] = err
+                    error = str(err)
+            if unit:
+                label = f"{label} [{unit}]"
+                if unit not in units:
+                    units.append(unit)
             (line,) = self.axes.plot([], [], linewidth=1, label=label,
-                                     drawstyle="steps-post" if signal.discrete else "default")
-            self.lines.append(line)
-            if signal.Unit and signal.Unit not in units:
-                units.append(signal.Unit)
-            ttk.Button(self.tags, text=f"{name} ✕", bootstyle="secondary-outline", padding=(4, 0),
-                       cursor="hand2", command=lambda key=(message, name): self.remove(key)).pack(side="left", padx=2)
+                                     drawstyle="steps-post" if discrete else "default")
+            self.artists.append(line)
+            self.add_tag(item, f"⚠ {tag}" if error else tag, error)
         self.axes.set_ylabel(", ".join(units))
         self.axes.legend(loc="upper left", fontsize="small")
-        if len(self.signals) == 1:
+        if len(self.items) == 1 and isinstance(self.items[0], RawLine):
             # A single labelled signal shows its labels (e.g. the phase I/P/T/R)
-            labels = schema.Messages[self.signals[0][0]].Signals[self.signals[0][1]].choice_labels()
+            labels = schema.Messages[self.items[0].message].Signals[self.items[0].signal].choice_labels()
             if labels:
                 self.axes.set_yticks(list(labels), list(labels.values()))
         self.canvas.draw_idle()
 
+    def add_tag(self, item: GraphLine, text: str, error: str | None) -> None:
+        """The item's button, which removes it; a typed formula also gets 💾"""
+        tag = ttk.Frame(self.tags)
+        tag.pack(side="left", padx=2)
+        if isinstance(item, FormulaLine):
+            ttk.Button(tag, text="💾", bootstyle="secondary-outline", padding=(2, 0), cursor="hand2",
+                       command=lambda: self.on_save(self, item.text)).pack(side="left")
+        button = ttk.Button(tag, text=f"{text} ✕", bootstyle="danger-outline" if error else "secondary-outline",
+                            padding=(4, 0), cursor="hand2", command=lambda: self.remove(item))
+        button.pack(side="left")
+        if error or (isinstance(item, FormulaLine) and text != item.text):
+            ttk.ToolTip(button, text=error or item.text)
+
     def draw(self, start: int, end: int, newest: int) -> None:
         """Values from `start` to `end` (ms); `newest` is the newest frame stored,
         so nothing is redrawn while neither the window nor the data changed"""
-        if not self.signals or self.drawn == (start, end, newest):
+        if not self.items or self.drawn == (start, end, newest):
             return
         self.drawn = (start, end, newest)
-        for (message, signal), line in zip(self.signals, self.lines):
-            samples = get_samples_between(message, signal, start, end)
-            line.set_data([t / 1000 for t, _ in samples], [v for _, v in samples])
+        schema = unwrap(get_schema())
+        for item, line in zip(self.items, self.artists):
+            if isinstance(item, RawLine):
+                samples = get_samples_between(item.message, item.signal, start, end)
+                line.set_data([t / 1000 for t, _ in samples], [v for _, v in samples])
+            elif isinstance(formula := self.resolved.get(item), Formula):
+                times, values = read_window(formula, schema, start, end)
+                line.set_data(times / 1000, values)
+            else:
+                line.set_data([], [])  # a formula that doesn't resolve draws nothing
         self.axes.set_xlim(start / 1000, end / 1000)
         # The y axis fits the values shown
         self.axes.relim()
@@ -606,7 +734,17 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         for i, graph in enumerate(graphs):
             graph.box.configure(bootstyle="primary" if i == index else "default")
 
-    graphs.extend(Graph(area, i + 1, lambda i=i: activate(i), lambda: refresh(now=True)) for i in range(4))
+    store = DerivedStore(default_path(), schema)
+    warning = store.load()
+    if warning:
+        parent_frame.after_idle(lambda: messagebox.showwarning("Senyals derivats", warning))
+
+    def save_formula(graph: Graph, text: str) -> None:
+        pass
+
+    graphs.extend(
+        Graph(area, i + 1, lambda i=i: activate(i), lambda: refresh(now=True), store, save_formula) for i in range(4)
+    )
 
     def set_layout(icon: str) -> None:
         cells = GRAPH_LAYOUTS[icon]
@@ -667,7 +805,7 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         selection = tree.selection()
         if selection and "." in selection[0]:
             message, name = selection[0].split(".", 1)
-            graphs[active[0]].add(message, name)
+            graphs[active[0]].add(RawLine(message, name))
 
     search.trace_add("write", populate)
     tree.bind("<Double-1>", on_double_click)
