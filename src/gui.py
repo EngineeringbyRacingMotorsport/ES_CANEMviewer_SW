@@ -10,6 +10,7 @@ import time
 
 import tkinter as tk
 import ttkbootstrap as ttk
+from ttkbootstrap.style.theme import ThemeDefinition
 import numpy as np
 from tkinter import filedialog, messagebox, simpledialog
 from .can import DRIVERS, CanBusReceiver, Loaded, detect_channels, read_recording, supported_interfaces
@@ -42,6 +43,7 @@ from .dashboard import (
 from .dashboard import default_path as dashboards_path
 from .derived import Derived, DerivedStore, default_path
 from .formula import CONSTANTS, FUNCTIONS, Formula, FormulaError, is_discrete, read_window
+from .userfile import app_data_dir, read_json, write_json
 from .utils import unwrap
 from can.typechecking import AutoDetectedConfig
 from collections.abc import Callable
@@ -71,6 +73,82 @@ KEY_VALUES = [
 
 ICONS_DIR = Path(__file__).parent / "icons"
 SCHEMA_PATH = "EMXCAN.json"
+
+# Light or dark, chosen in Configuració > Aparença and kept for the next start
+LIGHT_THEME, DARK_THEME = "canem-light", "canem-dark"
+CORPORATE_COLOUR = "#0A594D"
+# The bootstrap themes with the corporate colour as primary; on the dark background
+# a lighter tint of it, as #0A594D itself is too dark to read there (contrast 1.9)
+THEME_BASES = {LIGHT_THEME: ("bootstrap-light", CORPORATE_COLOUR), DARK_THEME: ("bootstrap-dark", "#209281")}
+# Run after the theme changes, to recolour what the app draws with its own colours
+theme_listeners: list[Callable[[], None]] = []
+
+
+def is_dark() -> bool:
+    return ttk.Style().theme_use() == DARK_THEME
+
+
+def ink() -> dict[str, str]:
+    """Colours for what the app draws itself (canvases, graphs, coloured
+    labels), in the theme in use. State and phase colours stay the same in both,
+    with black text on them."""
+    colours = ttk.Style().colors
+    dark = is_dark()
+    return {
+        "bg": colours.bg,
+        "fg": colours.fg,
+        "primary": colours.primary,
+        "muted": "#9AA0A6" if dark else "#808080",  # secondary text, ticks, outlines
+        "strong": "#C8CDD2" if dark else "#404040",  # steering wheel, minute lines
+        "faint": "#3A3F45" if dark else "#E4E4E4",  # gauge track
+        "off": "#343A40" if dark else "#F5F5F5",  # unlit phase squares and TSAL light
+        "off_text": "#6C757D" if dark else "#A0A0A0",
+        "no_data": "#495057" if dark else NO_DATA_COLOUR,
+    }
+
+
+def theme_axes(figure: Figure, axes) -> None:
+    """A matplotlib graph in the theme's colours; call after the axes are cleared"""
+    c = ink()
+    figure.set_facecolor(c["bg"])
+    axes.set_facecolor(c["bg"])
+    axes.tick_params(which="both", colors=c["fg"])
+    for spine in axes.spines.values():
+        spine.set_edgecolor(c["muted"])
+    for text in (axes.xaxis.label, axes.yaxis.label, axes.title, axes.xaxis.get_offset_text(), axes.yaxis.get_offset_text()):
+        text.set_color(c["fg"])
+
+
+def settings_path() -> Path:
+    """The user's app settings; CANEM_SETTINGS points elsewhere, e.g. for tests"""
+    return Path(os.environ["CANEM_SETTINGS"]) if "CANEM_SETTINGS" in os.environ else app_data_dir() / "settings.json"
+
+
+def read_settings() -> dict:
+    def parse(data: object) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("not an object")
+        return data
+
+    try:
+        data, _ = read_json(settings_path(), parse, {}, "la configuració")
+    except OSError:
+        return {}  # unreadable and can't be moved aside: the defaults, nothing lost
+    return data or {}
+
+
+def register_themes() -> None:
+    style = ttk.Style()
+    for name, (base, primary) in THEME_BASES.items():
+        base_theme = style._theme_definitions[base]  # no public getter for a theme's palette in ttkbootstrap 2.2
+        colours = {**vars(base_theme.colors), "primary": primary}
+        style.register_theme(ThemeDefinition(name, colours, mode=base_theme.mode))
+
+
+def apply_theme(dark: bool) -> None:
+    ttk.Style().theme_use(DARK_THEME if dark else LIGHT_THEME)
+    for listener in theme_listeners:
+        listener()
 
 # Time (ms) every page shows. None shows the newest data (CAN); in Datalogger
 # mode the timeline sets it.
@@ -144,11 +222,13 @@ def build_trafficlight(parent_frame, signals):
     def refresh() -> None:
         """Colours each signal by its state at the time shown, in that time's phase"""
         phase = get_phase(view_time) or Phase.I
+        c = ink()
         for message, message_labels in labels.items():
             states = get_latest_state(phase, message, view_time)
             for signal, label in message_labels.items():
                 state = states.get(signal)
-                label.configure(background=STATE_COLOURS[state[1]] if state else NO_DATA_COLOUR)
+                label.configure(background=STATE_COLOURS[state[1]] if state else c["no_data"],
+                                foreground="black" if state else c["fg"])
         refresh_values()
         if "refresh" in node_view:
             node_view["refresh"]()
@@ -183,7 +263,7 @@ def build_trafficlight(parent_frame, signals):
     values_frame.pack(pady=5, padx=5, anchor="nw", side="left")
     value_labels: dict[tuple[str, str], ttk.Label] = {}
     for message, name in KEY_VALUES:
-        ttk.Label(values_frame, text=name, font=("TkDefaultFont", 9), foreground="#707070").pack(anchor="w", pady=(4, 0))
+        ttk.Label(values_frame, text=name, font=("TkDefaultFont", 9), bootstyle="secondary").pack(anchor="w", pady=(4, 0))
         value_labels[(message, name)] = ttk.Label(values_frame, font=("TkDefaultFont", 12, "bold"), width=11)
         value_labels[(message, name)].pack(anchor="w")
 
@@ -215,6 +295,14 @@ def format_value(signal: Signal, value: int | float) -> str:
     return text
 
 
+def colour_tags(tree: ttk.Treeview) -> None:
+    """Row colours by state, in the theme in use"""
+    c = ink()
+    tree.tag_configure("none", background=c["no_data"], foreground=c["fg"])
+    for state, colour in STATE_COLOURS.items():
+        tree.tag_configure(state.name, background=colour, foreground="black")
+
+
 def build_node_view(
     parent_frame, schema: Schema, node: str, messages: dict[str, list[str]], selected: tuple[str, str] | None
 ) -> dict[str, Callable[[], None]]:
@@ -238,9 +326,7 @@ def build_node_view(
         for column, text, width in (("#0", "Senyal", 170), ("value", "Valor", 120), ("unit", "Unitat", 60), ("age", "Fa (ms)", 70)):
             tree.heading(column, text=text, anchor="w")
             tree.column(column, width=width, stretch=False, anchor="w" if column == "#0" else "e")
-        tree.tag_configure("none", background=NO_DATA_COLOUR)
-        for state, colour in STATE_COLOURS.items():
-            tree.tag_configure(state.name, background=colour)
+        colour_tags(tree)
         for signal in signals_in_message:
             tree.insert("", "end", iid=signal, text=signal, values=("—", schema.Messages[message].Signals[signal].Unit, "—"), tags=("none",))
         tree.pack(fill="x")
@@ -291,6 +377,7 @@ def build_node_view(
         unit = schema.Messages[message].Signals[signal].Unit
         axes.set_title(signal)
         axes.set_ylabel(unit)
+        theme_axes(figure, axes)  # every draw, so it follows a change of theme
         # Both axes follow the samples shown
         axes.relim()
         axes.autoscale_view()
@@ -300,6 +387,7 @@ def build_node_view(
         phase = get_phase(view_time) or Phase.I
         newest = current_time()
         for message, tree in tables.items():
+            colour_tags(tree)  # every refresh, so it follows a change of theme
             signals = schema.Messages[message].Signals
             states = get_latest_state(phase, message, view_time)
             times = get_latest_times(message, view_time)
@@ -506,6 +594,7 @@ class Graph(TileView):
         self.axes.clear()
         self.axes.grid(True, alpha=0.3)
         self.axes.tick_params(labelsize=7, length=2, pad=2)
+        theme_axes(self.figure, self.axes)
         # The x label goes top right, beside the legend, so the bottom keeps only
         # the tick values; ×10ⁿ goes above the y tick values, clear of the legend
         self.axes.xaxis.set_label_coords(1.0, 1.0)
@@ -560,7 +649,7 @@ class Graph(TileView):
         # fit the fixed margin
         self.axes.ticklabel_format(axis="y", style="sci", scilimits=(-3, 4), useOffset=False)
         # One row above the plot, so it never hides a line
-        self.axes.legend(loc="lower left", bbox_to_anchor=(0, 1), ncol=len(self.items), fontsize=7, frameon=False,
+        self.axes.legend(loc="lower left", bbox_to_anchor=(0, 1), ncol=len(self.items), fontsize=7, frameon=False, labelcolor=ink()["fg"],
                          borderaxespad=0.1, borderpad=0, handlelength=1.2, handletextpad=0.4, columnspacing=0.8)
         if not xy and len(self.items) == 1 and isinstance(self.items[0], RawLine) and self.items[0] not in self.resolved:
             # A single labelled signal shows its labels (e.g. the phase I/P/T/R)
@@ -639,7 +728,7 @@ class ValueTile(TileView):
         super().__init__(parent, tile, on_click, store)
         self.on_change = on_change
         # Tiny requested size: it fills its cells, never asks for more
-        self.canvas = tk.Canvas(self.box, width=40, height=40, highlightthickness=0, background="white")
+        self.canvas = tk.Canvas(self.box, width=40, height=40, highlightthickness=0, background=ttk.Style().colors.bg)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Button-1>", lambda _: on_click(), add="+")
         self.canvas.bind("<Configure>", lambda _: self.paint(force=True))
@@ -703,11 +792,13 @@ class ValueTile(TileView):
             return
         self.shown = state
         c.delete("all")
+        self.ink = ink()  # read when painting, so a change of theme shows at once
+        c.configure(background=self.ink["bg"])
         if not self.items:
             c.create_text(w / 2, h / 2, text="Fes doble clic en un senyal", fill="gray", width=w - 10, justify="center")
             return
         name = f"⚠ {self.label}" if self.error else self.label
-        c.create_text(6, 4, text=name, anchor="nw", fill="#C0392B" if self.error else "#505050", font=("TkDefaultFont", 9))
+        c.create_text(6, 4, text=name, anchor="nw", fill="#C0392B" if self.error else self.ink["fg"], font=("TkDefaultFont", 9))
         getattr(self, f"paint_{TILE_PAINTERS[self.kind]}")(c, w, h)
 
     def fraction(self) -> float:
@@ -720,7 +811,7 @@ class ValueTile(TileView):
         r = max(min(w / 2 - 14, (h - 44) / 1.75), 10)
         cx, cy = w / 2, 22 + r
         box = (cx - r, cy - r, cx + r, cy + r)
-        c.create_arc(*box, start=-45, extent=270, style="arc", width=10, outline="#E4E4E4")
+        c.create_arc(*box, start=-45, extent=270, style="arc", width=10, outline=self.ink["faint"])
         # Warning and critical zones from the signal's limits in the shown phase
         if self.signal is not None:
             limits = getattr(self.signal.Viewer.Limits, (get_phase(view_time) or Phase.I).name.lower())
@@ -736,54 +827,54 @@ class ValueTile(TileView):
         for i in range(6):
             angle = math.radians(225 - 270 * i / 5)
             c.create_line(cx + (r - 14) * math.cos(angle), cy - (r - 14) * math.sin(angle),
-                          cx + (r - 6) * math.cos(angle), cy - (r - 6) * math.sin(angle), fill="#808080")
+                          cx + (r - 6) * math.cos(angle), cy - (r - 6) * math.sin(angle), fill=self.ink["muted"])
         for value, angle in ((low, 225), (high, -45)):
             a = math.radians(angle)
-            c.create_text(cx + r * math.cos(a), cy - r * math.sin(a) + 8, text=f"{value:g}", anchor="n", fill="#808080", font=("TkDefaultFont", 8))
+            c.create_text(cx + r * math.cos(a), cy - r * math.sin(a) + 8, text=f"{value:g}", anchor="n", fill=self.ink["muted"], font=("TkDefaultFont", 8))
         if self.value is not None:
             angle = math.radians(225 - 270 * self.fraction())
             c.create_line(cx, cy, cx + (r - 10) * math.cos(angle), cy - (r - 10) * math.sin(angle), width=3, fill="#C0392B", capstyle="round")
-        c.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, fill="#404040", outline="")
+        c.create_oval(cx - 5, cy - 5, cx + 5, cy + 5, fill=self.ink["strong"], outline="")
         # In the dial's open bottom, clear of the needle
-        c.create_text(cx, cy + r * 0.75, text=self.text(), font=("TkDefaultFont", max(9, int(r / 6)), "bold"))
+        c.create_text(cx, cy + r * 0.75, text=self.text(), font=("TkDefaultFont", max(9, int(r / 6)), "bold"), fill=self.ink["fg"])
 
     def paint_wheel(self, c: tk.Canvas, w: int, h: int) -> None:
         reach = float(self.options.get("range", 180))
         angle = min(max(self.value or 0.0, -reach), reach)
         r = max(min(w, h - 40) / 2 - 8, 10)
         cx, cy = w / 2, (h - 20) / 2 + 12
-        c.create_oval(cx - r, cy - r, cx + r, cy + r, width=max(4, r / 8), outline="#404040")
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, width=max(4, r / 8), outline=self.ink["strong"])
         # Spokes to the left, right and bottom, and a mark on top, turned clockwise
         for spoke in (0, 180, 270):
             a = math.radians(spoke - angle)
-            c.create_line(cx, cy, cx + r * math.cos(a), cy - r * math.sin(a), width=max(3, r / 10), fill="#404040")
+            c.create_line(cx, cy, cx + r * math.cos(a), cy - r * math.sin(a), width=max(3, r / 10), fill=self.ink["strong"])
         a = math.radians(90 - angle)
         c.create_line(cx + (r - r / 6) * math.cos(a), cy - (r - r / 6) * math.sin(a),
                       cx + (r + r / 10) * math.cos(a), cy - (r + r / 10) * math.sin(a), width=max(4, r / 7), fill="#C0392B")
-        c.create_oval(cx - r / 4, cy - r / 4, cx + r / 4, cy + r / 4, fill="#606060", outline="")
-        c.create_text(cx, h - 4, text=self.text() if self.value is None else f"{self.value:.0f}°", anchor="s", font=("TkDefaultFont", 11, "bold"))
+        c.create_oval(cx - r / 4, cy - r / 4, cx + r / 4, cy + r / 4, fill=self.ink["muted"], outline="")
+        c.create_text(cx, h - 4, text=self.text() if self.value is None else f"{self.value:.0f}°", anchor="s", font=("TkDefaultFont", 11, "bold"), fill=self.ink["fg"])
 
     def paint_bar(self, c: tk.Canvas, w: int, h: int) -> None:
         low, high = self.bounds()
         fill = STATE_COLOURS[State.OK]
         if self.options.get("vertical"):
             x0, x1, y0, y1 = w / 2 - min(w / 4, 30), w / 2 + min(w / 4, 30), 24, h - 28
-            c.create_rectangle(x0, y0, x1, y1, outline="#B0B0B0")
+            c.create_rectangle(x0, y0, x1, y1, outline=self.ink["muted"])
             if self.value is not None:
                 c.create_rectangle(x0, y1 - (y1 - y0) * self.fraction(), x1, y1, fill=fill, outline="")
-            c.create_text(w / 2, h - 4, text=self.text(), anchor="s", font=("TkDefaultFont", 11, "bold"))
+            c.create_text(w / 2, h - 4, text=self.text(), anchor="s", font=("TkDefaultFont", 11, "bold"), fill=self.ink["fg"])
         else:
             x0, x1, y0, y1 = 10, w - 10, h / 2 - min(h / 6, 18), h / 2 + min(h / 6, 18)
-            c.create_rectangle(x0, y0, x1, y1, outline="#B0B0B0")
+            c.create_rectangle(x0, y0, x1, y1, outline=self.ink["muted"])
             if self.value is not None:
                 c.create_rectangle(x0, y0, x0 + (x1 - x0) * self.fraction(), y1, fill=fill, outline="")
-            c.create_text(w / 2, y1 + 6, text=self.text(), anchor="n", font=("TkDefaultFont", 11, "bold"))
-            c.create_text(x0, y0 - 2, text=f"{low:g}", anchor="sw", fill="#808080", font=("TkDefaultFont", 8))
-            c.create_text(x1, y0 - 2, text=f"{high:g}", anchor="se", fill="#808080", font=("TkDefaultFont", 8))
+            c.create_text(w / 2, y1 + 6, text=self.text(), anchor="n", font=("TkDefaultFont", 11, "bold"), fill=self.ink["fg"])
+            c.create_text(x0, y0 - 2, text=f"{low:g}", anchor="sw", fill=self.ink["muted"], font=("TkDefaultFont", 8))
+            c.create_text(x1, y0 - 2, text=f"{high:g}", anchor="se", fill=self.ink["muted"], font=("TkDefaultFont", 8))
 
     def paint_number(self, c: tk.Canvas, w: int, h: int) -> None:
         size = max(10, int(min(h * 0.3, w / max(len(self.text()), 1) * 1.1)))
-        c.create_text(w / 2, h / 2 + 6, text=self.text(), font=("TkDefaultFont", size, "bold"))
+        c.create_text(w / 2, h / 2 + 6, text=self.text(), font=("TkDefaultFont", size, "bold"), fill=self.ink["fg"])
 
 
 TILE_PAINTERS = {"Rellotge": "gauge", "Volant": "wheel", "Barra": "bar", "Número": "number"}
@@ -826,7 +917,7 @@ def build_timeline(parent_frame) -> None:
     entry = ttk.Entry(bar, width=8, justify="right")
     entry.pack(side="right", padx=(10, 4))
 
-    box = tk.Canvas(bar, height=TIMELINE_HEIGHT, highlightthickness=0, background="white", cursor="hand2")
+    box = tk.Canvas(bar, height=TIMELINE_HEIGHT, highlightthickness=0, cursor="hand2")
     box.pack(side="left", fill="x", expand=True, padx=10)
 
     def x_of(t: int) -> float:
@@ -841,6 +932,8 @@ def build_timeline(parent_frame) -> None:
         """Phases, minute and 10 s lines, restarts and the box; the cursor is
         moved by show()"""
         box.delete("all")
+        c = ink()
+        box.configure(background=c["bg"])
         height = TIMELINE_HEIGHT
         active = source.kind == "Datalogger"
         if active:
@@ -855,14 +948,15 @@ def build_timeline(parent_frame) -> None:
                 if ms % 60_000:
                     box.create_line(x, height * 0.55, x, height, fill="#9A9A9A")
                 else:
-                    box.create_line(x, 0, x, height, fill="#404040")
+                    box.create_line(x, 0, x, height, fill=c["strong"])
                     if ms:
-                        box.create_text(x + 3, 2, text=f"{ms // 60_000}:00", anchor="nw", font=("TkDefaultFont", 7))
+                        # On the phase colours, which stay light in both themes
+                        box.create_text(x + 3, 2, text=f"{ms // 60_000}:00", anchor="nw", font=("TkDefaultFont", 7), fill="black")
             for restart in source.restarts:
                 box.create_line(x_of(restart), 0, x_of(restart), height, fill="red", width=2, dash=(3, 2))
         box.create_rectangle(TIMELINE_PAD, 0, box.winfo_width() - TIMELINE_PAD, height - 1,
-                             outline="#808080" if active else "#C8C8C8")
-        box.create_line(0, 0, 0, height, fill="#1F3A93", width=3, tags="cursor", state="hidden")
+                             outline=c["muted"] if active else c["faint"])
+        box.create_line(0, 0, 0, height, fill=c["primary"], width=3, tags="cursor", state="hidden")
         show()
 
     def show() -> None:
@@ -907,6 +1001,7 @@ def build_timeline(parent_frame) -> None:
     box.bind("<B1-Motion>", pressed)
     box.bind("<Configure>", draw)
     playback.views.append((draw, show))
+    theme_listeners.append(draw)
 
 
 class Playback:
@@ -1099,7 +1194,6 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
     tree on the left; each user saves their own. Returns the function that
     redraws them."""
     schema = unwrap(get_schema())
-    colours = ttk.Style().colors
     signal_messages = {name: message for messages in signals.values() for message, names in messages.items() for name in names}
 
     # Left column, each control under what it acts on: the dashboard (list,
@@ -1183,7 +1277,7 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         if editing[0]:
             taken = {cell for view in views for cell in view.place.cells()}
             for row, col in sorted(Place(0, 0, GRID, GRID).cells() - taken):
-                cell = tk.Canvas(area, highlightthickness=0, background=colours.bg, cursor="crosshair", width=10, height=10)
+                cell = tk.Canvas(area, highlightthickness=0, background=ttk.Style().colors.bg, cursor="crosshair", width=10, height=10)
                 cell.place(relx=col / GRID, rely=row / GRID, relwidth=1 / GRID, relheight=1 / GRID,
                            x=TILE_GAP, y=TILE_GAP, width=-2 * TILE_GAP, height=-2 * TILE_GAP)
                 cell.bind("<Configure>", lambda e: (e.widget.delete("all"), e.widget.create_rectangle(
@@ -1241,6 +1335,7 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         r, c, h, w = place.row / GRID, place.col / GRID, place.rows / GRID, place.cols / GRID
         for line, spot in zip(outline, (dict(relx=c, rely=r, relwidth=w), dict(relx=c, rely=r + h, relwidth=w, y=-3),
                                         dict(relx=c, rely=r, relheight=h), dict(relx=c + w, rely=r, relheight=h, x=-3))):
+            colours = ttk.Style().colors  # of the theme in use
             line.configure(background=colours.primary if drag["fits"] else colours.danger)
             line.place(**spot, width=3 if "relheight" in spot else None, height=3 if "relwidth" in spot else None)
             line.lift()
@@ -1743,6 +1838,14 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
     last = dashboards.last() or next(iter(dashboards.names()), None)
     show(unwrap(dashboards.get(last)) if last else default_dashboard())
     closing_checks.append(confirm_leave)
+
+    def recolour() -> None:
+        layout()  # the empty cells' background
+        for view in views:
+            view.rebuild()
+        refresh(now=True)
+
+    theme_listeners.append(recolour)
     return refresh
 
 
@@ -1820,7 +1923,7 @@ def build_bottom_bar(parent_frame) -> Callable[[], None]:
 
     right = ttk.Frame(bar)
     right.pack(side="right", padx=(10, 0))
-    tsal = tk.Label(right, text="TSAL LIGHT", font=BAR_FONT, foreground="black",
+    tsal = tk.Label(right, text="TSAL LIGHT", font=BAR_FONT,
                     highlightthickness=1, highlightbackground="#A0A0A0")
     tsal.grid(row=0, column=0, columnspan=len(Phase), sticky="ew", padx=2, pady=(0, 3))
     squares: dict[Phase, tk.Label] = {}
@@ -1857,18 +1960,20 @@ def build_bottom_bar(parent_frame) -> Callable[[], None]:
             bus["text"] = bus_text(samples)
 
         current = get_phase(view_time)
+        c = ink()  # read every refresh, so a change of theme shows at once
         for phase, square in squares.items():
             on = phase == current
             square.configure(
-                background=PHASE_COLOURS[phase] if on else "#F5F5F5",
-                foreground="black" if on else "#A0A0A0",
+                background=PHASE_COLOURS[phase] if on else c["off"],
+                foreground="black" if on else c["off_text"],
                 relief="solid" if on else "ridge",
             )
         green, red = (get_last_samples(*signal, 1, view_time) for signal in (TSAL_GREEN, TSAL_RED))
         # Flipped on every refresh, i.e. every 200 ms of the app's timer (5 Hz)
         flash[0] = not flash[0]
         colour = tsal_colour(bool(green and green[0][1] == 1), bool(red and red[0][1] == 1), flash[0])
-        tsal.configure(background=colour)
+        lit = colour != TSAL_COLOURS["off"]
+        tsal.configure(background=colour if lit else c["off"], foreground="black" if lit else c["off_text"])
 
     source.listeners.append(show_mode)
     show_mode()
@@ -1890,20 +1995,26 @@ RECORDING_TYPES = [
 
 
 def build_sources(parent_frame):
-    """Font de dades: un fitxer del datalogger o un adaptador CAN (UDP, més endavant)"""
+    """Font de dades: un fitxer del datalogger o un adaptador CAN (UDP, més endavant).
+    Every option shows at once, one box each; the one chosen in its title is
+    enabled, the others are greyed out."""
     choice = tk.StringVar(value="Datalogger")
-    choices = ttk.Frame(parent_frame)
-    choices.pack(anchor="nw", padx=20, pady=(20, 0))
-    panels: dict[str, ttk.Frame] = {}
+    ttk.Style().configure("Source.TRadiobutton", font=("TkDefaultFont", 11, "bold"))
+    panels: dict[str, ttk.Labelframe] = {}
     for kind in ("Datalogger", "CAN", "UDP"):
-        ttk.Radiobutton(choices, text=kind, value=kind, variable=choice, command=lambda: show_panel(),
-                        state="disabled" if kind == "UDP" else "normal").pack(side="left", padx=(0, 20))
-        panels[kind] = ttk.Frame(parent_frame, padding=10, borderwidth=2, relief="ridge")
+        panel = ttk.Labelframe(parent_frame, padding=12)
+        title = ttk.Radiobutton(panel, text=kind, value=kind, variable=choice, style="Source.TRadiobutton",
+                                command=lambda: update_states(), cursor="hand2",
+                                state="disabled" if kind == "UDP" else "normal")
+        panel.configure(labelwidget=title)
+        panel.pack(fill="x", padx=20, pady=(20 if kind == "Datalogger" else 0, 12), anchor="nw")
+        panels[kind] = panel
 
-    def show_panel() -> None:
-        for panel in panels.values():
-            panel.pack_forget()
-        panels[choice.get()].pack(pady=10, padx=20, anchor="nw")
+    def grey_labels(widget: tk.Misc, off: bool) -> None:
+        for child in widget.winfo_children():
+            if isinstance(child, ttk.Label):
+                child.state(["disabled" if off else "!disabled"])
+            grey_labels(child, off)
 
     # Datalogger
     datalogger = panels["Datalogger"]
@@ -1986,6 +2097,8 @@ def build_sources(parent_frame):
         # The data shown until now is only replaced once the file has loaded
         set_connection(conn)
         source.opened("Datalogger", name, loaded.restarts)
+        choice.set("Datalogger")  # a file can also be opened from outside this page
+        update_states()
         file_label["text"] = path
         file_error["text"] = ""
         notes = [f"{loaded.frames} trames, {format_time(source.end - source.start)}"]
@@ -2003,12 +2116,18 @@ def build_sources(parent_frame):
     def counts(r: CanBusReceiver) -> str:
         return f"{r.received} trames desades · {r.dropped} descartades"
 
-    def set_connected(connected: bool) -> None:
-        idle = "disabled" if connected else "normal"
-        adapter.configure(state="disabled" if connected else "readonly")
+    def update_states() -> None:
+        """Enables the chosen option's controls (those that fit whether the
+        adapter is connected) and greys out the rest"""
+        chosen, connected = choice.get(), receiver is not None
+        open_button.configure(state="normal" if chosen == "Datalogger" else "disabled")
+        can_idle = chosen == "CAN" and not connected
+        adapter.configure(state="readonly" if can_idle else "disabled")
         for widget in (bitrate, detect_button, connect_button):
-            widget.configure(state=idle)
-        disconnect_button.configure(state="normal" if connected else "disabled")
+            widget.configure(state="normal" if can_idle else "disabled")
+        disconnect_button.configure(state="normal" if chosen == "CAN" and connected else "disabled")
+        for kind, panel in panels.items():
+            grey_labels(panel, kind != chosen)
 
     def detect() -> None:
         nonlocal channels
@@ -2071,7 +2190,7 @@ def build_sources(parent_frame):
         set_connection(conn)
         receiver = r
         error["text"] = ""
-        set_connected(True)
+        update_states()
         source.receiver, source.bitrate = r, int(text) if text else None
         source.opened("CAN", adapter.get())
         file_label["text"] = "Cap fitxer obert"
@@ -2083,7 +2202,7 @@ def build_sources(parent_frame):
             return
         r, receiver = receiver, None
         source.receiver = None
-        set_connected(False)
+        update_states()
         try:
             r.stop()
         except Exception as e:
@@ -2129,7 +2248,7 @@ def build_sources(parent_frame):
     root.protocol("WM_DELETE_WINDOW", on_close)
     # macOS's Quit (Cmd+Q) doesn't go through WM_DELETE_WINDOW
     root.createcommand("::tk::mac::Quit", on_close)
-    show_panel()
+    update_states()
     detect()
     return open_file
 
@@ -2142,8 +2261,31 @@ def build_temperatures(parent_frame, signals):
     for signal in signals:
         ttk.Label(tempframe, text=signal).pack()
 
+def build_appearance(parent_frame) -> None:
+    """Aparença: light or dark, applied at once and kept for the next start"""
+    box = ttk.Labelframe(parent_frame, text="Mode", padding=12)
+    box.pack(anchor="nw", padx=20, pady=20)
+    mode = tk.StringVar(value="dark" if is_dark() else "light")
+    note = ttk.Label(box, bootstyle="danger", wraplength=400)
+
+    def choose() -> None:
+        apply_theme(mode.get() == "dark")
+        try:
+            write_json(settings_path(), {**read_settings(), "theme": mode.get()})
+            note["text"] = ""
+        except OSError as err:
+            note["text"] = f"No s'ha pogut desar per a la propera vegada: {err}"
+
+    for value, text in (("light", "☀  Clar"), ("dark", "🌙  Fosc")):
+        ttk.Radiobutton(box, text=text, value=value, variable=mode, command=choose, cursor="hand2").pack(anchor="w", pady=3)
+    note.pack(anchor="w", pady=(6, 0))
+
+
 def create_app():
-    root = ttk.Window(themename="bootstrap-light")
+    dark = read_settings().get("theme") == "dark"
+    root = ttk.Window(themename=THEME_BASES[DARK_THEME if dark else LIGHT_THEME][0])
+    register_themes()
+    apply_theme(dark)
     root.title("CANEM Viewer")
     root.geometry("1860x1045")
     root.resizable(False, False)
@@ -2156,7 +2298,7 @@ def create_app():
     # Estructura de navegació
     mainmenu = {
         "Visualitzar": ("Traffic light", "Gràfics", "BMS", "SDC", "Dinàmica","Temperatures"),
-        "Configuració": ("Font de dades", "Editar fitxers"),
+        "Configuració": ("Font de dades", "Aparença", "Editar fitxers"),
     }
 
     primary_notebook = ttk.Notebook(root, padding=0)
@@ -2187,6 +2329,8 @@ def create_app():
                 refresh_grafics = build_grafics(sub_frame, dict_signals)
             if sub_title == "Font de dades":
                 build_sources(sub_frame)
+            if sub_title == "Aparença":
+                build_appearance(sub_frame)
             if sub_title == "Temperatures":
                 build_temperatures(sub_frame, dict_signals)
 
