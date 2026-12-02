@@ -125,11 +125,44 @@ def test_align_same_message_multiplexed():
 
 def test_expiry_gap():
     expiry = {"FpDIGRpot": 60, "imdHVsystvolt": 3000}
-    _, v = ev("FpDIGRpot + imdHVsystvolt",
+    t, v = ev("FpDIGRpot + imdHVsystvolt",
               {"FpDIGRpot": [(0, 1), (100, 2)], "imdHVsystvolt": [(0, 10), (50, 10), (100, 10)]}, expiry)
-    assert list(v) == [11, 11, 12]  # at t=50 the age is 50 ≤ 60: held
+    # At t=50 the age is 50 ≤ 60: held. FpDIGRpot's samples expire before the
+    # next one (and before the window's end), so the line breaks at 61 and 161.
+    assert list(t) == [0, 50, 61, 100, 161]
+    assert v[0] == 11 and v[1] == 11 and np.isnan(v[2]) and v[3] == 12 and np.isnan(v[4])
     _, v = ev("FpDIGRpot + imdHVsystvolt", {"FpDIGRpot": [(0, 1)], "imdHVsystvolt": [(0, 10), (61, 10)]}, expiry)
     assert v[0] == 11 and np.isnan(v[1])  # age 61 > 60: expired
+
+
+def test_expiry_gap_single_input():
+    # Nothing else is sampled during the dropout: the line still breaks
+    t, v = ev("iVout * 2", {"iVout": [(0, 1), (100, 1), (5100, 2)]}, {"iVout": 2100}, end=6000)
+    assert list(t) == [0, 100, 2201, 5100]
+    assert list(v[:2]) == [2, 2] and np.isnan(v[2]) and v[3] == 4
+
+
+def test_expiry_before_window():
+    # The sample before the window is too old: the line starts with a gap
+    t, v = ev("iVout * 2", {"iVout": [(-10_000, 1), (3000, 2)]}, {"iVout": 2100}, start=0, end=6000)
+    assert list(t) == [-10_000, -10_000 + 2101, 3000, 3000 + 2101]
+    assert v[0] == 2 and np.isnan(v[1]) and v[2] == 4 and np.isnan(v[3])
+
+
+def test_no_break_past_window_end():
+    t, _ = ev("iVout", {"iVout": [(900, 1)]}, {"iVout": 2100}, end=1000)
+    assert list(t) == [900]
+
+
+def test_too_big_or_deep():
+    expect_error(lambda: parse("1" + "0" * 400), "")
+    expect_error(lambda: parse("-" * 5000 + "iVout"), "")
+    deep = "-" * 300 + "iVout"
+    expect_error(lambda: resolve("A", SCHEMA, {"A": deep + " + B", "B": deep + " + C", "C": deep}), "")
+
+
+def test_check_name_normalised():
+    expect_error(lambda: check_name("I\u00b5", SCHEMA, []), "")
 
 
 def test_no_answer_is_gap():

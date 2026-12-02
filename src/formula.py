@@ -8,6 +8,7 @@ numbers, names, + - * / ^, and the functions below. It is never run as code.
 import ast
 import keyword
 import math
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
@@ -34,6 +35,8 @@ CONSTANTS: dict[str, float] = {"pi": math.pi, "e": math.e}
 
 _OPERATORS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)
 _SIGNS = (ast.USub, ast.UAdd)
+TOO_DEEP = "La fórmula és massa llarga o té massa nivells"
+MAX_DEPTH = 200  # levels of a formula once derived signals are expanded; computing it recurses
 
 
 ## The formula's expression, once checked to be plain math. `^` is power.
@@ -42,9 +45,11 @@ def parse(text: str) -> ast.expr:
         raise FormulaError("La fórmula és buida")
     try:
         tree = ast.parse(text.strip().replace("^", "**"), mode="eval")
+        _check(tree.body)
     except SyntaxError:
         raise FormulaError("Fórmula incompleta o mal escrita") from None
-    _check(tree.body)
+    except (RecursionError, MemoryError):
+        raise FormulaError(TOO_DEEP) from None
     return tree.body
 
 
@@ -69,8 +74,22 @@ class Formula:
 ## name -> formula), else a constant
 def resolve(text: str, schema: Schema, definitions: Mapping[str, str]) -> Formula:
     inputs: dict[str, str] = {}
-    tree = _expand(parse(text), _signal_messages(schema), definitions, inputs, [])
+    try:
+        tree = _expand(parse(text), _signal_messages(schema), definitions, inputs, [])
+    except (RecursionError, MemoryError):
+        raise FormulaError(TOO_DEEP) from None
+    if _depth(tree) > MAX_DEPTH:
+        raise FormulaError(TOO_DEEP)
     return Formula(text, tree, inputs)
+
+
+def _depth(tree: ast.expr) -> int:
+    deepest, stack = 0, [(tree, 1)]
+    while stack:
+        node, depth = stack.pop()
+        deepest = max(deepest, depth)
+        stack.extend((child, depth + 1) for child in ast.iter_child_nodes(node))
+    return deepest
 
 
 ## How long (ms) a signal's last value is held before it counts as missing:
@@ -98,6 +117,8 @@ def is_discrete(formula: Formula, schema: Schema) -> bool:
 ## ms, value), oldest first) and how long each is held (None for ever). The
 ## formula gets a value whenever any input has a sample; the others give their
 ## last one, until it expires. Missing inputs and values with no answer are NaN.
+## Where an input expires before its next sample, a NaN point is added just after
+## it expires, so the line breaks there even if nothing else is sampled then.
 ## A formula without inputs gives its value at `start` and `end`.
 def evaluate(
     formula: Formula,
@@ -106,15 +127,21 @@ def evaluate(
     start: int,
     end: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    if not formula.inputs:
+    inputs = {name: np.array(samples[name], dtype=float).reshape(-1, 2) for name in formula.inputs}
+    if not inputs:
         times = np.array([start, end], dtype=float)
     else:
-        times = np.unique(np.concatenate(
-            [np.array([t for t, _ in samples[name]], dtype=float) for name in formula.inputs]
-        ))
+        parts = []
+        for name, rows in inputs.items():
+            parts.append(rows[:, 0])
+            limit = expiry.get(name)
+            if limit is not None and len(rows):
+                expired = rows[:, 0] + limit + 1
+                following = np.append(rows[1:, 0], np.inf)
+                parts.append(expired[(expired < following) & (expired <= end)])
+        times = np.unique(np.concatenate(parts))
     values: dict[str, np.ndarray] = {}
-    for name in formula.inputs:
-        rows = np.array(samples[name], dtype=float).reshape(-1, 2)
+    for name, rows in inputs.items():
         if len(rows) == 0:
             values[name] = np.full(times.shape, np.nan)
             continue
@@ -172,7 +199,8 @@ def _compute(node: ast.expr, values: Mapping[str, np.ndarray]):
 
 ## Refuses a name that can't be given to a derived signal
 def check_name(name: str, schema: Schema, taken: Iterable[str]) -> None:
-    if not name.isidentifier() or keyword.iskeyword(name):
+    # Python reads some letters as others (µ as μ), so such a name couldn't be found
+    if not name.isidentifier() or keyword.iskeyword(name) or unicodedata.normalize("NFKC", name) != name:
         raise FormulaError("El nom ha de ser una sola paraula, de lletres, números i _, sense començar per un número")
     if name in _signal_messages(schema):
         raise FormulaError(f"Ja hi ha un senyal anomenat {name}")
@@ -239,7 +267,10 @@ def _check(node: ast.expr) -> None:
         case ast.UnaryOp(op=op, operand=operand) if isinstance(op, _SIGNS):
             _check(operand)
         case ast.Constant(value=value) if isinstance(value, int | float) and not isinstance(value, bool):
-            pass
+            try:
+                float(value)
+            except OverflowError:
+                raise FormulaError("Hi ha un número massa gran") from None
         case ast.Name():
             pass
         case ast.Call(func=ast.Name(id=name), args=args, keywords=keywords):

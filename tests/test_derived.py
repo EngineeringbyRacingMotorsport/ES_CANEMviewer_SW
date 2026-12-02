@@ -72,6 +72,38 @@ def test_refusals(path: Path, store: DerivedStore):
     assert unwrap(store.get("Pbat")).formula == "iVout * iIout * 2"
 
 
+def test_unmovable_bad_file_never_overwritten(path: Path, store: DerivedStore):
+    path.write_text('{"version": 1, "derived": [{"name": "Keep", "formula": "iVout"')
+    path.with_name("derivats.json.bak").mkdir()  # so the bad file can't be moved aside
+    assert store.load() is not None and store.items() == []
+    try:
+        store.save(Derived("New", "iIout"))
+        raise AssertionError("saved over a file it couldn't read")
+    except OSError:
+        pass
+    assert "Keep" in path.read_text()
+
+
+def test_moved_aside_during_save_warns(path: Path, store: DerivedStore):
+    store.load()
+    store.save(Derived("A", "iVout"))
+    path.write_text("{bad")  # another copy, or a person, broke it meanwhile
+    warning = store.save(Derived("B", "iIout"))
+    assert warning and "derivats.json.bak" in warning
+    assert [d.name for d in store.items()] == ["A", "B"]
+
+
+def test_failed_write_leaves_no_temp_file(path: Path, store: DerivedStore):
+    store.load()
+    try:
+        with patch("src.derived.os.replace", side_effect=PermissionError("locked")):  # as on Windows
+            store.save(Derived("A", "iVout"))
+        raise AssertionError("no error")
+    except OSError:
+        pass
+    assert list(path.parent.iterdir()) == []
+
+
 def test_broken_definition_kept(path: Path, store: DerivedStore):
     path.write_text(json.dumps({"version": 1, "derived": [{"name": "Old", "formula": "gone", "unit": ""}]}))
     store.load()

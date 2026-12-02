@@ -535,8 +535,13 @@ class Graph:
                 samples = get_samples_between(item.message, item.signal, start, end)
                 line.set_data([t / 1000 for t, _ in samples], [v for _, v in samples])
             elif isinstance(formula := self.resolved.get(item), Formula):
-                times, values = read_window(formula, schema, start, end)
-                line.set_data(times / 1000, values)
+                try:
+                    times, values = read_window(formula, schema, start, end)
+                    line.set_data(times / 1000, values)
+                except Exception as e:
+                    # One formula never stops the others from drawing
+                    print(f"Error: {formula.text}: {e}")
+                    line.set_data([], [])
             else:
                 line.set_data([], [])  # a formula that doesn't resolve draws nothing
         self.axes.set_xlim(start / 1000, end / 1000)
@@ -752,12 +757,14 @@ def open_derived_dialog(
     def save(*_: object) -> None:
         item = Derived(name_entry.get().strip(), formula_entry.get().strip(), unit_entry.get().strip())
         try:
-            store.save(item, existing.name if existing else None)
-        except FormulaError as err:
+            warning = store.save(item, existing.name if existing else None)
+        except (FormulaError, OSError) as err:
             error["text"] = str(err)
             return
         saved.append(item.name)
         dialog.destroy()
+        if warning:
+            messagebox.showwarning("Senyals derivats", warning, parent=parent)
 
     buttons = ttk.Frame(frame)
     buttons.grid(row=4, column=0, columnspan=2, sticky="e", pady=(10, 0))
@@ -767,6 +774,7 @@ def open_derived_dialog(
     dialog.bind("<KP_Enter>", save)
     dialog.bind("<Escape>", lambda _: dialog.destroy())
     name_entry.focus_set()
+    dialog.wait_visibility()  # a grab on a window not shown yet fails on Linux
     dialog.grab_set()
     dialog.wait_window()
     return saved[0] if saved else None
@@ -855,7 +863,7 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         # Derived signals first, always there so new ones can be made from it
         tree.insert("", "end", iid=DERIVED_NODE, text="Derivats", open=bool(query) or was_open)
         for derived in store.items():
-            if query and query not in derived.name.lower():
+            if query and query not in derived.name.lower() and query not in "derivats":
                 continue
             broken = store.error(derived.name) is not None
             tree.insert(DERIVED_NODE, "end", iid=DERIVED_PREFIX + derived.name,
@@ -897,13 +905,18 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
         if not messagebox.askyesno("Esborrar", f"Vols esborrar {name}?", parent=parent_frame):
             return
         try:
-            store.delete(name)
-        except FormulaError as err:
+            warning = store.delete(name)
+        except (FormulaError, OSError) as err:
             messagebox.showerror("Esborrar", str(err), parent=parent_frame)
+            return
+        if warning:
+            messagebox.showwarning("Senyals derivats", warning, parent=parent_frame)
 
-    def on_right_click(event: tk.Event) -> None:
+    menu = tk.Menu(tree, tearoff=0)  # one menu, filled for the row clicked
+
+    def on_right_click(event: tk.Event) -> str | None:
         row = tree.identify_row(event.y)
-        menu = tk.Menu(tree, tearoff=0)
+        menu.delete(0, "end")
         if row == DERIVED_NODE:
             menu.add_command(label="Nou…", command=new_derived)
         elif row.startswith(DERIVED_PREFIX):
@@ -911,12 +924,13 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
             menu.add_command(label="Edita…", command=lambda: open_derived_dialog(parent_frame, store, store.get(name)))
             menu.add_command(label="Esborra", command=lambda: delete_derived(name))
         else:
-            return
+            return None
         tree.selection_set(row)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+        return "break"  # Ctrl-click on macOS would also toggle the selection
 
     def on_store_change(old: str | None, new: str | None) -> None:
         for graph in graphs:

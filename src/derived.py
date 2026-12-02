@@ -51,8 +51,13 @@ class DerivedStore:
 
     def load(self) -> str | None:
         """Reads the file. Returns a warning to show the user, if it couldn't be
-        read: it's then moved aside, never overwritten."""
-        items, warning = self._read()
+        read: it's then moved aside, never overwritten. If it can't even be moved
+        aside, nothing is saved until it can be read."""
+        try:
+            items, warning = self._read()
+        except OSError as err:
+            self._items = {}
+            return f"{err} No es desarà cap senyal derivat fins que es pugui llegir."
         self._items = items if items is not None else {}
         return warning
 
@@ -76,10 +81,11 @@ class DerivedStore:
     def dependents(self, name: str) -> list[str]:
         return self._dependents(self._items, name)
 
-    def save(self, item: Derived, old_name: str | None = None) -> None:
+    def save(self, item: Derived, old_name: str | None = None) -> str | None:
         """Adds `item`, or replaces `old_name` with it. Raises FormulaError if it
-        can't be saved."""
-        items = self._latest()
+        can't be saved, OSError if the file can't be read or written. Returns a
+        warning to show, if the file had to be moved aside first."""
+        items, warning = self._latest()
         check_name(item.name, self.schema, (n for n in items if n != old_name))
         if old_name is not None and old_name != item.name:
             if users := self._dependents(items, old_name):
@@ -89,14 +95,17 @@ class DerivedStore:
         resolve(item.formula, self.schema, self._definitions(items))
         self._write(items)
         self._notify(old_name, item.name)
+        return warning
 
-    def delete(self, name: str) -> None:
-        items = self._latest()
+    def delete(self, name: str) -> str | None:
+        """Like save()"""
+        items, warning = self._latest()
         if users := self._dependents(items, name):
             raise FormulaError(f"No es pot esborrar {name}: el fan servir {', '.join(users)}")
         items.pop(name, None)
         self._write(items)
         self._notify(name, None)
+        return warning
 
     def _notify(self, old: str | None, new: str | None) -> None:
         for listener in list(self.listeners):
@@ -117,14 +126,17 @@ class DerivedStore:
                 pass
         return users
 
-    def _latest(self) -> dict[str, Derived]:
-        """What the file holds now: another copy of the app may have changed it"""
-        items, _ = self._read()
-        return dict(items if items is not None else self._items)
+    def _latest(self) -> tuple[dict[str, Derived], str | None]:
+        """What the file holds now, as another copy of the app may have changed
+        it; or, if it had to be moved aside, what this copy holds, with the
+        warning. Raises OSError if it can't be read nor moved aside."""
+        items, warning = self._read()
+        return dict(items if items is not None else self._items), warning
 
     def _read(self) -> tuple[dict[str, Derived] | None, str | None]:
         """The file's derived signals ({} if there's no file), or None and a
-        warning if it can't be read, after moving it aside"""
+        warning if it can't be read, after moving it aside. Raises OSError if it
+        can't be moved aside, so it's never written over."""
         if not self.path.exists():
             return {}, None
         try:
@@ -142,8 +154,9 @@ class DerivedStore:
             backup = self.path.with_name(self.path.name + ".bak")
             try:
                 os.replace(self.path, backup)
-            except OSError:
-                return None, f"No s'han pogut llegir els senyals derivats de {self.path}."
+            except OSError as err:
+                raise OSError(f"No s'han pogut llegir els senyals derivats de {self.path}, "
+                              f"ni apartar el fitxer ({err}).") from None
             return None, (f"No s'han pogut llegir els senyals derivats de {self.path}. "
                           f"El fitxer s'ha desat com a {backup} i es comença sense cap.")
 
@@ -154,5 +167,11 @@ class DerivedStore:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.path.parent, suffix=".tmp", delete=False) as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.write("\n")
-        os.replace(f.name, self.path)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.replace(f.name, self.path)
+        except OSError:
+            os.remove(f.name)
+            raise
         self._items = items
