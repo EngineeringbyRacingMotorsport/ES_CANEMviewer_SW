@@ -8,9 +8,12 @@ numbers, names, + - * / ^, and the functions below. It is never run as code.
 import ast
 import keyword
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import reduce
+import numpy as np
 from .schema import Schema
+from .state import get_samples_between
 
 
 class FormulaError(ValueError):
@@ -68,6 +71,103 @@ def resolve(text: str, schema: Schema, definitions: Mapping[str, str]) -> Formul
     inputs: dict[str, str] = {}
     tree = _expand(parse(text), _signal_messages(schema), definitions, inputs, [])
     return Formula(text, tree, inputs)
+
+
+## How long (ms) a signal's last value is held before it counts as missing:
+## three missed cycles of its message, None if the message has no cycle time. A
+## multiplexed signal comes round once per register, so it gets the cycles of
+## all of them.
+def expiry_ms(schema: Schema, message: str, signal: str) -> int | None:
+    msg = schema.Messages[message]
+    if not msg.CycleTime:
+        return None
+    cycles = 3
+    if msg.Signals[signal].MultiplexerIds:
+        cycles *= len({i for s in msg.Signals.values() for i in s.MultiplexerIds or ()})
+    return cycles * msg.CycleTime
+
+
+## Whether the formula only reads signals that hold states, so it's drawn in steps
+def is_discrete(formula: Formula, schema: Schema) -> bool:
+    return bool(formula.inputs) and all(
+        schema.Messages[message].Signals[signal].discrete for signal, message in formula.inputs.items()
+    )
+
+
+## Times (ms) and values of the formula, from each input's samples (as (time in
+## ms, value), oldest first) and how long each is held (None for ever). The
+## formula gets a value whenever any input has a sample; the others give their
+## last one, until it expires. Missing inputs and values with no answer are NaN.
+## A formula without inputs gives its value at `start` and `end`.
+def evaluate(
+    formula: Formula,
+    samples: Mapping[str, Sequence[tuple[int, int | float]]],
+    expiry: Mapping[str, int | None],
+    start: int,
+    end: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if not formula.inputs:
+        times = np.array([start, end], dtype=float)
+    else:
+        times = np.unique(np.concatenate(
+            [np.array([t for t, _ in samples[name]], dtype=float) for name in formula.inputs]
+        ))
+    values: dict[str, np.ndarray] = {}
+    for name in formula.inputs:
+        rows = np.array(samples[name], dtype=float).reshape(-1, 2)
+        if len(rows) == 0:
+            values[name] = np.full(times.shape, np.nan)
+            continue
+        index = np.searchsorted(rows[:, 0], times, side="right") - 1
+        held = np.maximum(index, 0)
+        value = np.where(index >= 0, rows[held, 1], np.nan)
+        limit = expiry.get(name)
+        if limit is not None:
+            value[times - rows[held, 0] > limit] = np.nan
+        values[name] = value
+    with np.errstate(all="ignore"):
+        result = np.broadcast_to(np.asarray(_compute(formula.tree, values), dtype=float), times.shape).copy()
+    result[~np.isfinite(result)] = np.nan
+    return times, result
+
+
+## The formula over the window `start` to `end` (ms) of the loaded data
+def read_window(formula: Formula, schema: Schema, start: int, end: int) -> tuple[np.ndarray, np.ndarray]:
+    samples = {name: get_samples_between(message, name, start, end) for name, message in formula.inputs.items()}
+    expiry = {name: expiry_ms(schema, message, name) for name, message in formula.inputs.items()}
+    return evaluate(formula, samples, expiry, start, end)
+
+
+def _round(x):
+    """Half away from zero, as people round"""
+    return np.sign(x) * np.floor(np.abs(x) + 0.5)
+
+
+_NUMPY_FUNCTIONS = {
+    "abs": np.abs, "sqrt": np.sqrt, "exp": np.exp, "log": np.log, "log10": np.log10,
+    "sin": np.sin, "cos": np.cos, "tan": np.tan, "asin": np.arcsin, "acos": np.arccos, "atan": np.arctan,
+    "floor": np.floor, "ceil": np.ceil, "round": _round, "atan2": np.arctan2,
+    "min": lambda *args: reduce(np.minimum, args), "max": lambda *args: reduce(np.maximum, args),
+}
+_NUMPY_OPERATORS = {
+    ast.Add: np.add, ast.Sub: np.subtract, ast.Mult: np.multiply, ast.Div: np.divide, ast.Pow: np.power,
+}
+
+
+def _compute(node: ast.expr, values: Mapping[str, np.ndarray]):
+    match node:
+        case ast.Constant(value=value):
+            return float(value)
+        case ast.Name(id=name):
+            return values[name] if name in values else CONSTANTS[name]
+        case ast.BinOp(left=left, op=op, right=right):
+            return _NUMPY_OPERATORS[type(op)](_compute(left, values), _compute(right, values))
+        case ast.UnaryOp(op=op, operand=operand):
+            value = _compute(operand, values)
+            return -value if isinstance(op, ast.USub) else value
+        case ast.Call(func=ast.Name(id=name), args=args):
+            return _NUMPY_FUNCTIONS[name](*(_compute(arg, values) for arg in args))
+    raise AssertionError(f"unchecked formula part: {ast.dump(node)}")
 
 
 ## Refuses a name that can't be given to a derived signal
