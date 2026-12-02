@@ -4,15 +4,13 @@ picked from the Gràfics tree like real signals. Each user has their own, in a
 file in their app-data folder.
 """
 
-import json
 import os
-import sys
-import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from .formula import Formula, FormulaError, check_name, names_used, resolve
 from .schema import Schema
+from .userfile import app_data_dir, read_json, write_json
 
 FILE_VERSION = 1
 
@@ -29,13 +27,7 @@ class Derived:
 def default_path() -> Path:
     if override := os.environ.get("CANEM_DERIVATS"):
         return Path(override)
-    if sys.platform == "win32":
-        base = os.environ.get("APPDATA")
-        return (Path(base) if base else Path.home() / "AppData" / "Roaming") / "CANEMviewer" / "derivats.json"
-    if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "CANEMviewer" / "derivats.json"
-    base = os.environ.get("XDG_CONFIG_HOME")
-    return (Path(base) if base else Path.home() / ".config") / "canemviewer" / "derivats.json"
+    return app_data_dir() / "derivats.json"
 
 
 class DerivedStore:
@@ -137,41 +129,22 @@ class DerivedStore:
         """The file's derived signals ({} if there's no file), or None and a
         warning if it can't be read, after moving it aside. Raises OSError if it
         can't be moved aside, so it's never written over."""
-        if not self.path.exists():
-            return {}, None
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or data.get("version") != FILE_VERSION:
-                raise ValueError("unknown format")
-            items = {}
-            for entry in data["derived"]:
-                item = Derived(entry["name"], entry["formula"], entry.get("unit", ""))
-                if not all(isinstance(v, str) for v in (item.name, item.formula, item.unit)):
-                    raise ValueError("not text")
-                items[item.name] = item
-            return items, None
-        except (OSError, ValueError, KeyError, TypeError):
-            backup = self.path.with_name(self.path.name + ".bak")
-            try:
-                os.replace(self.path, backup)
-            except OSError as err:
-                raise OSError(f"No s'han pogut llegir els senyals derivats de {self.path}, "
-                              f"ni apartar el fitxer ({err}).") from None
-            return None, (f"No s'han pogut llegir els senyals derivats de {self.path}. "
-                          f"El fitxer s'ha desat com a {backup} i es comença sense cap.")
+        return read_json(self.path, _parse, {}, "els senyals derivats")
 
     def _write(self, items: dict[str, Derived]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"version": FILE_VERSION, "derived": [asdict(d) for d in sorted(items.values(), key=lambda d: d.name.lower())]}
-        # Written aside first, so a crash never leaves half a file
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.path.parent, suffix=".tmp", delete=False) as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        try:
-            os.replace(f.name, self.path)
-        except OSError:
-            os.remove(f.name)
-            raise
+        write_json(self.path, {"version": FILE_VERSION, "derived": [
+            asdict(d) for d in sorted(items.values(), key=lambda d: d.name.lower())
+        ]})
         self._items = items
+
+
+def _parse(data: object) -> dict[str, Derived]:
+    if not isinstance(data, dict) or data.get("version") != FILE_VERSION:
+        raise ValueError("unknown format")
+    items = {}
+    for entry in data["derived"]:
+        item = Derived(entry["name"], entry["formula"], entry.get("unit", ""))
+        if not all(isinstance(v, str) for v in (item.name, item.formula, item.unit)):
+            raise ValueError("not text")
+        items[item.name] = item
+    return items
