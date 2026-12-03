@@ -12,7 +12,7 @@ import tkinter as tk
 import ttkbootstrap as ttk
 from ttkbootstrap.style.theme import ThemeDefinition
 import numpy as np
-from tkinter import filedialog, messagebox, simpledialog
+from tkinter import filedialog, font, messagebox, simpledialog
 from .can import DRIVERS, CanBusReceiver, Loaded, detect_channels, read_recording, supported_interfaces
 from .schema import (
     Schema,
@@ -179,6 +179,36 @@ def load_svg(name: str, width: int) -> tk.PhotoImage:
 
     return tksvg.SvgImage(file=path, scaletowidth=width)
 
+def px(size: float) -> int:
+    """Pixels on this screen for a size given at 125% Windows scaling, so it keeps
+    up with the text, which Tk scales itself"""
+    return round(size * ttk.Style().master.winfo_fpixels("1i") / 120)
+
+
+def scrolled(parent: tk.Misc) -> ttk.ScrolledFrame:
+    """A frame that scrolls when it's taller than its place, with no bar when it isn't"""
+    frame = ttk.ScrolledFrame(parent, padding=0)
+
+    def fit(_: tk.Event) -> None:
+        (frame.show_scrollbars if frame.winfo_reqheight() > frame.container.winfo_height() else frame.hide_scrollbars)()
+
+    frame.container.bind("<Configure>", fit, add="+")
+    frame.bind("<Configure>", fit, add="+")
+    return frame
+
+
+def flow(box: tk.Misc) -> None:
+    """Places the box's widgets side by side, on as many lines as its width needs"""
+    x = y = height = 0
+    for child in box.winfo_children():
+        width, height = child.winfo_reqwidth() + 4, child.winfo_reqheight() + 4
+        if x and x + width > box.winfo_width():
+            x, y = 0, y + height
+        child.place(x=x + 2, y=y + 2)
+        x += width
+    box.configure(height=y + height)
+
+
 def build_trafficlight(parent_frame, signals):
     """Crea els elements visuals del Traffic Light una sola vegada."""
     schema = unwrap(get_schema())
@@ -186,8 +216,10 @@ def build_trafficlight(parent_frame, signals):
     grid_view.pack(fill="both", expand=True)
     node_view: dict[str, Callable[[], None]] = {}  # "refresh" / "close" of the open node, if any
 
-    lightframe = ttk.Frame(grid_view, height=700, width=1300, borderwidth=2, relief="ridge")
-    lightframe.pack(pady=5, padx=5, anchor="nw", side="left", expand=False)
+    scroll = scrolled(grid_view)
+    scroll.pack(pady=5, padx=5, side="left", fill="both", expand=True)
+    lightframe = ttk.Frame(scroll, borderwidth=2, relief="ridge")
+    lightframe.pack(fill="x")
 
     labels: dict[str, dict[str, ttk.Label]] = {}  # message -> signal -> label
     board_column_width = max((len(str(board)) for board in signals), default=8) + 1
@@ -209,11 +241,14 @@ def build_trafficlight(parent_frame, signals):
 
             message_label = ttk.Label(message_frame, text=message, width=message_column_width, anchor="w")
             message_label.grid(row=0, column=0, pady=2, padx=2, sticky="w")
-            for widget in (message_frame, message_label):
+            message_frame.columnconfigure(1, weight=1)
+            cells = ttk.Frame(message_frame)
+            cells.grid(row=0, column=1, sticky="ew")
+            cells.bind("<Configure>", lambda event: flow(event.widget))
+            for widget in (message_frame, message_label, cells):
                 clickable(widget, lambda board=board: open_node(board))
-            for column, signal in enumerate(signals_in_message, start=1):
-                signal_frame = ttk.Frame(message_frame, borderwidth=2, relief=None)
-                signal_frame.grid(row=0, column=column, pady=2, padx=2, sticky="w")
+            for signal in signals_in_message:
+                signal_frame = ttk.Frame(cells, borderwidth=2, relief=None)
                 label = ttk.Label(signal_frame, text=signal, padding=(5,0))
                 label.pack(pady=0, padx=0, anchor="center")
                 labels.setdefault(message, {})[signal] = label
@@ -261,7 +296,7 @@ def build_trafficlight(parent_frame, signals):
 
     # Key values beside the grid, at the time shown
     values_frame = ttk.Frame(grid_view, borderwidth=2, relief="ridge", padding=(8, 4))
-    values_frame.pack(pady=5, padx=5, anchor="nw", side="left")
+    values_frame.pack(pady=5, padx=5, anchor="n", side="right", before=scroll.container)  # never squeezed out by the grid
     value_labels: dict[tuple[str, str], ttk.Label] = {}
     for message, name in KEY_VALUES:
         ttk.Label(values_frame, text=name, font=("TkDefaultFont", 9), bootstyle="secondary").pack(anchor="w", pady=(4, 0))
@@ -312,7 +347,7 @@ def build_node_view(
     view = ttk.Frame(parent_frame)
     view.pack(fill="both", expand=True, padx=5, pady=5)
     ttk.Label(view, text=node, font=("TkDefaultFont", 12, "bold")).pack(anchor="w", pady=(0, 5))
-    left = ttk.Frame(view)
+    left = scrolled(view)
     left.pack(side="left", fill="y", anchor="n")
     right = ttk.Frame(view)
     right.pack(side="left", fill="both", expand=True, padx=(10, 0))
@@ -326,13 +361,16 @@ def build_node_view(
         tree = ttk.Treeview(box, columns=("value", "unit", "age"), height=len(signals_in_message), selectmode="browse")
         for column, text, width in (("#0", "Senyal", 170), ("value", "Valor", 120), ("unit", "Unitat", 60), ("age", "Fa (ms)", 70)):
             tree.heading(column, text=text, anchor="w")
-            tree.column(column, width=width, stretch=False, anchor="w" if column == "#0" else "e")
+            tree.column(column, width=px(width), stretch=False, anchor="w" if column == "#0" else "e")
         colour_tags(tree)
         for signal in signals_in_message:
             tree.insert("", "end", iid=signal, text=signal, values=("—", schema.Messages[message].Signals[signal].Unit, "—"), tags=("none",))
         tree.pack(fill="x")
         tree.bind("<<TreeviewSelect>>", lambda _, message=message: select(message))
         tables[message] = tree
+    left.update_idletasks()
+    left.container.grid_propagate(False)
+    left.container.configure(width=left.winfo_reqwidth() + left.vbar.winfo_reqwidth())
 
     # Packed before the graph, which then takes the space that's left
     controls = ttk.Frame(right)
@@ -977,8 +1015,8 @@ def build_timeline(parent_frame) -> None:
         box.coords("cursor", x, 0, x, TIMELINE_HEIGHT)
         box.itemconfigure("cursor", state="normal")
         total["text"] = f"/ {format_time(source.end - source.start)}"
-        # Not while the user is typing a time in it
-        if entry.focus_get() is not entry:
+        # Not while the user is typing a time in it (Tk's own focus query, as for the search box)
+        if entry.tk.call("focus") != str(entry):
             entry.delete(0, "end")
             entry.insert(0, format_time(view_time - source.start))
 
@@ -1706,8 +1744,8 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
     tree = ttk.Treeview(tree_frame, columns=("unit",), selectmode="browse")
     tree.heading("#0", text="Senyal", anchor="w")
     tree.heading("unit", text="Unitat", anchor="w")
-    tree.column("#0", width=216)  # the box around it takes the rest of the column's old width
-    tree.column("unit", width=60)
+    tree.column("#0", width=px(216))  # the box around it takes the rest of the column's old width
+    tree.column("unit", width=px(60))
     scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
     tree.configure(yscrollcommand=scroll.set)
     tree.pack(side="left", fill="y")
@@ -2275,8 +2313,9 @@ def build_sdc(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callabl
               for message, names in messages.items() for signal in names if "SDC" in signal}
     has_relays = any(SDC_RELAY_MESSAGE in messages for messages in signals.values())
     order = resolve_order(read_settings().get("sdc_order"), list(points))
-    state: dict = {"editing": False, "drag": None, "values": None, "slot": 100.0}
+    state: dict = {"editing": False, "drag": None, "values": None, "slot": 100.0, "zoom": 1.0}
     LEFT, Y = 20, 190
+    name_width = max((font.Font(font=("TkDefaultFont", -15)).measure(name) for name in points), default=0)
 
     bar = ttk.Frame(parent_frame)
     bar.pack(fill="x", padx=20, pady=(12, 0))
@@ -2285,65 +2324,71 @@ def build_sdc(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callabl
     note = ttk.Label(bar, bootstyle="danger")
     note.pack(side="right", padx=10)
     box = tk.Canvas(parent_frame, height=380, highlightthickness=0)
-    box.pack(fill="x", padx=20, pady=10)
+    box.pack(fill="both", expand=True, padx=20, pady=10)
 
     def switch(x0: float, x1: float, y: float, value, c: dict[str, str]) -> None:
         """Wire from x0 to x1 with a switch in the middle: shut and green when
         closed, lifted and red when open, lifted and grey with no data"""
         colour = c["muted"] if value is None else SDC_CLOSED if value else SDC_OPEN
         cx = (x0 + x1) / 2
-        box.create_line(x0, y, cx - 18, y, fill=c["strong"], width=2)
-        box.create_line(cx + 18, y, x1, y, fill=c["strong"], width=2)
+        box.create_line(x0, y, cx - 18, y, fill=c["strong"], width=2 * state["zoom"])
+        box.create_line(cx + 18, y, x1, y, fill=c["strong"], width=2 * state["zoom"])
         for x in (cx - 18, cx + 18):
             box.create_oval(x - 3, y - 3, x + 3, y + 3, fill=colour, outline=colour)
-        box.create_line(cx - 18, y, *((cx + 18, y) if value else (cx + 13, y - 18)), fill=colour, width=3)
+        box.create_line(cx - 18, y, *((cx + 18, y) if value else (cx + 13, y - 18)), fill=colour, width=3 * state["zoom"])
 
     def draw() -> None:
         c = ink()
         box.delete("all")
         box.configure(background=c["bg"])
-        width = box.winfo_width()
-        if width < 100:
+        if box.winfo_width() < 100:
             return  # not laid out yet
+        # Everything is placed as if the circuit had its normal size, then enlarged
+        # to fill a bigger window; never smaller than the rest of the app's text
+        zoom = state["zoom"] = max(px(100) / 100, min(box.winfo_width() / 1780, box.winfo_height() / 380))
+        width = box.winfo_width() / zoom
         values = state["values"] or {}
-        bold = ("TkDefaultFont", 10, "bold")
+        small, normal, bold = (("TkDefaultFont", -round(size * zoom), *style) for size, *style in ((13,), (15,), (17, "bold")))
         for i, (text, colour) in enumerate((("Tancat (1)", SDC_CLOSED), ("Obert (0)", SDC_OPEN), ("Sense dades", c["muted"]))):
             x = LEFT + i * 130
             box.create_rectangle(x, 14, x + 12, 26, fill=colour, outline="")
-            box.create_text(x + 18, 20, text=text, anchor="w", fill=c["fg"])
+            box.create_text(x + 18, 20, text=text, anchor="w", fill=c["fg"], font=normal)
 
         # shortcut: one row of points; wrap it if many more SDC points are ever added
-        slot = state["slot"] = max(80, min(130, (width - LEFT - (360 if has_relays else 20)) / max(len(order), 1)))
+        slot = state["slot"] = max(50, min(130, (width - LEFT - (300 if has_relays else 20)) / max(len(order), 1)))
+        step = 34 if slot < name_width + 6 else 0  # every other name lower when they don't fit side by side
         for i, name in enumerate(order):
             x0 = LEFT + i * slot
             switch(x0, x0 + slot, Y, values.get(name), c)
-            box.create_text(x0 + slot / 2, Y + 26, text=name, fill=c["fg"], font=("TkDefaultFont", 9))
-            box.create_text(x0 + slot / 2, Y + 42, text=points[name][0], fill=c["muted"], font=("TkDefaultFont", 8))
+            y = Y + step * (i % 2)
+            box.create_text(x0 + slot / 2, y + 26, text=name, fill=c["fg"], font=normal)
+            box.create_text(x0 + slot / 2, y + 42, text=points[name][0], fill=c["muted"], font=small)
             if state["editing"]:
-                box.create_rectangle(x0 + 3, Y - 34, x0 + slot - 3, Y + 54, outline=c["muted"], dash=(4, 3))
+                box.create_rectangle(x0 + 3, Y - 34, x0 + slot - 3, Y + 54 + step, outline=c["muted"], dash=(4, 3))
 
         if has_relays:
             end = LEFT + len(order) * slot
             split = end + 30
             rows = (Y - 100, Y, Y + 100)
-            box.create_line(end, Y, split, Y, fill=c["strong"], width=2)
-            box.create_line(split, rows[0], split, rows[-1], fill=c["strong"], width=2)
+            box.create_line(end, Y, split, Y, fill=c["strong"], width=2 * state["zoom"])
+            box.create_line(split, rows[0], split, rows[-1], fill=c["strong"], width=2 * state["zoom"])
             warn = "#FFC107" if is_dark() else "#9A6700"
             for (label, real, intended), y in zip(SDC_RELAYS, rows):
                 have, want = values.get(real), values.get(intended)
                 switch(split, split + 90, y, have, c)
                 box.create_text(split + 100, y - 9, text=label, anchor="w", fill=c["fg"], font=bold)
-                box.create_text(split + 100, y + 10, anchor="w", fill=c["muted"],
+                box.create_text(split + 100, y + 10, anchor="w", fill=c["muted"], font=normal,
                                 text="ordre: —" if want is None else f"ordre: {'tancat' if want else 'obert'}")
                 if have is not None and want is not None and bool(have) != bool(want):
                     box.create_text(split + 100, y + 30, anchor="w", text="⚠ ordre ≠ estat", fill=warn, font=bold)
+        box.scale("all", 0, 0, zoom, zoom)
 
     def gap_at(x: float) -> int:
-        return min(max(round((x - LEFT) / state["slot"]), 0), len(order))
+        return min(max(round((x / state["zoom"] - LEFT) / state["slot"]), 0), len(order))
 
     def press(event: tk.Event) -> None:
-        i = int((event.x - LEFT) // state["slot"])
-        if state["editing"] and 0 <= i < len(order) and abs(event.y - Y) < 55:
+        i = int((event.x / state["zoom"] - LEFT) // state["slot"])
+        if state["editing"] and 0 <= i < len(order) and -55 < event.y / state["zoom"] - Y < 90:
             state["drag"] = order[i]
 
     def motion(event: tk.Event) -> None:
@@ -2351,6 +2396,7 @@ def build_sdc(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callabl
             box.delete("marker")
             x = LEFT + gap_at(event.x) * state["slot"]
             box.create_line(x, Y - 40, x, Y + 58, fill=ink()["primary"], width=3, tags="marker")
+            box.scale("marker", 0, 0, state["zoom"], state["zoom"])
 
     def release(event: tk.Event) -> None:
         if state["drag"]:
@@ -2415,8 +2461,13 @@ def create_app():
     register_themes()
     apply_theme(dark)
     root.title("CANEM Viewer")
-    root.geometry("1860x1045")
-    root.resizable(False, False)
+    width, height = min(px(1860), root.winfo_screenwidth() - 20), min(px(1045), root.winfo_screenheight() - 100)
+    root.geometry(f"{width}x{height}")
+    # Smaller than this, the signal tree in Gràfics and the last source in Font de dades get cut off
+    root.minsize(min(px(1280), width), min(px(720), height))
+    root.maxsize(10000, 10000)  # Tk's own limit is the main screen, which may be smaller than a second one
+    # Lays out the whole page before painting: Tk would repaint it after each nested frame
+    root.bind("<Configure>", lambda event: root.update_idletasks() if event.widget is root else None, add="+")
 
     ttk.Style().configure("TButton", focusthickness=0)
 
