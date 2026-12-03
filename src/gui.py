@@ -2411,7 +2411,7 @@ def build_appearance(parent_frame) -> None:
 
 def create_app():
     dark = read_settings().get("theme") == "dark"
-    root = ttk.Window(themename=THEME_BASES[DARK_THEME if dark else LIGHT_THEME][0])
+    root = ttk.Window(themename=THEME_BASES[DARK_THEME if dark else LIGHT_THEME][0], iconphoto=str(ICONS_DIR / "app.png"))
     register_themes()
     apply_theme(dark)
     root.title("CANEM Viewer")
