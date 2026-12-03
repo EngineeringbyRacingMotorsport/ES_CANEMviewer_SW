@@ -101,6 +101,7 @@
       "Senders": [
         "Inverter"
       ],
+      "CycleTime": 100,
       "Signals": {
         "iWarn": {
           "StartBit": 24,
@@ -178,6 +179,7 @@
       "Senders": [
         "IMD"
       ],
+      "CycleTime": 1000,
       "Signals": {
         "imdUnbalmeascount": {
           "StartBit": 32,
@@ -208,6 +210,7 @@
       "Senders": [
         "IMD"
       ],
+      "CycleTime": 1000,
       "Signals": {
         "imdHVsystvolt": {
           "StartBit": 32,
@@ -239,6 +242,7 @@
       "Senders": [
         "IMD"
       ],
+      "CycleTime": 1000,
       "Signals": {
         "imdIquality": {
           "StartBit": 56,
@@ -274,6 +278,7 @@
       "Senders": [
         "IMD"
       ],
+      "CycleTime": 500,
       "Signals": {
         "imdWarningsalarms": {
           "StartBit": 32,
@@ -304,6 +309,7 @@
       "Senders": [
         "Inverter"
       ],
+      "CycleTime": 10,
       "Signals": {
         "iReqInterval": {
           "StartBit": 16,
@@ -342,6 +348,7 @@
       "Senders": [
         "RearECU"
       ],
+      "CycleTime": 100,
       "Signals": {
         "IpT_Mot": {
           "StartBit": 16,
@@ -394,6 +401,7 @@
       "Senders": [
         "FrontECU"
       ],
+      "CycleTime": 10,
       "Signals": {
         "FpDIGRpot": {
           "StartBit": 0,
@@ -457,6 +465,7 @@
       "Senders": [
         "FrontECU"
       ],
+      "CycleTime": 10,
       "Signals": {
         "FpINTtsoff": {
           "StartBit": 0,
@@ -581,6 +590,7 @@
       "Senders": [
         "RearECU"
       ],
+      "CycleTime": 100,
       "Signals": {
         "RpSHU": {
           "StartBit": 24,
@@ -657,6 +667,7 @@
       "Senders": [
         "RearECU"
       ],
+      "CycleTime": 100,
       "Signals": {
         "IpV": {
           "StartBit": 32,
@@ -695,6 +706,7 @@
       "Senders": [
         "RearECU"
       ],
+      "CycleTime": 100,
       "Signals": {
         "RpANLtempoutinv": {
           "StartBit": 0,
@@ -737,6 +749,7 @@
       "Senders": [
         "RearECU"
       ],
+      "CycleTime": 100,
       "Signals": {
         "RpANLRRsus": {
           "StartBit": 0,
@@ -878,6 +891,7 @@
       "Senders": [
         "HVAB"
       ],
+      "CycleTime": 10,
       "Signals": {
         "ApTHRhv": {
           "StartBit": 0,
@@ -904,6 +918,7 @@
       "Senders": [
         "HVDB"
       ],
+      "CycleTime": 10,
       "Signals": {
         "BpTHRbrake": {
           "StartBit": 0,
@@ -1002,6 +1017,7 @@
       "Senders": [
         "TSAL"
       ],
+      "CycleTime": 10,
       "Signals": {
         "TpDIGspre": {
           "StartBit": 0,
@@ -1089,6 +1105,7 @@
       "Senders": [
         "SDC"
       ],
+      "CycleTime": 10,
       "Signals": {
         "SpERRbms": {
           "StartBit": 0,
@@ -1157,6 +1174,7 @@
       "Senders": [
         "CSB"
       ],
+      "CycleTime": 100,
       "Signals": {
         "CpSTAShtOut": {
           "StartBit": 0,

@@ -3,6 +3,7 @@ Generates a simulated drive into a packet file, using the messages defined in th
 signal metadata file. Each message with a CycleTime is sent at that period.
 
 Run from the project root: python -m tools.gen_example [json_path] [out_path]
+e.g. for the EM06: python -m tools.gen_example EM06CAN.json example_em06.cpf
 
 Recreates a datalogger log of a 10-minute session (10 ms ticks):
 - 0..5 s: Idle, low voltage on
@@ -38,6 +39,9 @@ TICK_MS = 10
 
 # Inverter registers sent in turn by InverterTX, selected by RegID
 INVERTER_REGISTERS = (48, 72, 73, 74, 138, 143, 160)
+
+# Simulated messages without a CycleTime, as their real period isn't known
+PERIODS_MS = dict.fromkeys(("BMS_Current", "BMS_Voltage", "BMS_CellTemp", "BMS_Supply"), 100)
 
 
 def write_uleb128(out: BufferedIOBase, value: int) -> None:
@@ -140,7 +144,9 @@ class Car:
         return min(100.0, max(0.0, throttle)), min(40.0, max(0.0, brake))
 
     def signals(self, name: str) -> dict[str, Any] | None:
+        """Values for the message, including signals only some of the JSON files have"""
         speed = round(self.speed)
+        low_voltage = 24.8 - self.t * 0.0008
         rpm = round(self.speed / 3.6 / (2 * math.pi * 0.23) * 60 * 4.4)
         b = int  # booleans encoded as 0/1
         voltage = round(self.dc_link)
@@ -155,6 +161,9 @@ class Car:
                     "FpDIGRvel": max(0, speed + self.rng.randint(-1, 1)) if speed else 0,
                     "FpDIGLvel": max(0, speed + self.rng.randint(-1, 1)) if speed else 0,
                     "FpANLbrake": max(0.0, self.brake + self.noise(0.3)),
+                    "FpANLRspeed": max(0.0, self.speed + self.noise(0.5)) if speed else 0,
+                    "FpANLLspeed": max(0.0, self.speed + self.noise(0.5)) if speed else 0,
+                    "FpANLlv": low_voltage,
                 }
             case "FrontECU_M2":
                 return {
@@ -163,13 +172,14 @@ class Car:
                     "FpINTr2d": b(self.r2d_button),
                     "FpINTmenu": 0,
                     "FpDIGmicrosd": 1,
-                    "FpSTAphase": self.phase,
+                    "FpDIGphase": self.phase,
                     "FpSDCinertia": 1,
                     "FpSDCbots": 1,
                     "FpSDCcsdb": 1,
                     "FpERRapps": 0,
                     "FpDIGrefri": b(self.hv),
                     "FpDIGr2d": b(self.r2d),
+                    "FpINTrefrion": 0,
                     "FpDIGvel": speed,
                     "FpSHU": 310 + self.rng.randint(-15, 15),
                 }
@@ -183,7 +193,7 @@ class Car:
                     "RpSTAbrkledR": b(self.brake > 2.0),
                     "RpSTAbrkledG": 0,
                     "RpSTAbrkledB": 0,
-                    "RpSIGlvs": round(24_800 - self.t * 0.8) + self.rng.randint(-150, 150),
+                    "RpSIGlvs": round(low_voltage),
                 }
             case "RearECU_M2":
                 return {
@@ -201,8 +211,37 @@ class Car:
                     "IpErrL2": 0,
                     "IpErrH2": 0,
                 }
+            case "RearECU_M4":
+                return {
+                    "RpANLtempoutinv": round(self.t_igbt),
+                    "RpANLtempininv": round(self.t_igbt - 3),
+                    "RpANLtempinmot": round(self.t_mot - 3),
+                    "RpANLtempoutmot": round(self.t_mot),
+                }
+            case "RearECU_M5":
+                return {
+                    "RpANLRRsus": round(35 + self.throttle * 0.05 + self.noise(2.0)),
+                    "RpANLRLsus": round(35 + self.throttle * 0.05 + self.noise(2.0)),
+                }
+            case "BMS_Current":
+                return {"BpANLbatc": self.current}
+            case "BMS_Voltage":
+                return {"BpANLbatv": self.pack}
+            case "BMS_CellTemp":
+                hottest = round(30 + self.used_ah)
+                return {
+                    "BpTempContentID": 1,
+                    "BpANLmaxt": hottest,
+                    "BpANLmint": hottest - 4,
+                    "BpANLmaxtid": 5,
+                    "BpANLmintid": 1,
+                }
+            case "BMS_Supply":
+                return {"BpSupplyContentID": 2, "BpANLlv": low_voltage}
+            case "CSB":
+                return {"CpSTAShtOut": 0}  # all its firmware sends for now
             case "InverterRX":
-                return {"FpANLRpot": round(self.throttle / 100 * 32767)}
+                return {"iCmd": 0x90, "FpANLRpot": round(self.throttle / 100 * 32767)}
             case "InverterTX":
                 register = INVERTER_REGISTERS[self.inverter_register]
                 self.inverter_register = (self.inverter_register + 1) % len(
@@ -266,6 +305,7 @@ class Car:
                     "BpTHRcurrent": b(self.current > 150.0),
                     "BpERRplaus": 0,
                     "BpERRtimer": 0,
+                    "DpINTtsalred": b(self.dc_link > 60.0),
                     "BpSDC": 1,
                     "DpSDC": 1,
                     "DpTHRhv": b(self.dc_link > 60.0),
@@ -309,9 +349,9 @@ def main(json_path: str, out_path: str) -> None:
     schema = Schema.model_validate_json(read_text_file(json_path))
     db = _create_database(schema)
     periods = {
-        name: message.CycleTime
+        name: period
         for name, message in schema.Messages.items()
-        if message.CycleTime is not None
+        if (period := message.CycleTime or PERIODS_MS.get(name))
     }
 
     car = Car(random.Random(0))
@@ -325,7 +365,7 @@ def main(json_path: str, out_path: str) -> None:
                 msg = db.get_message_by_name(name)
                 signals = car.signals(name)
                 if signals is not None:
-                    data = msg.encode(signals)
+                    data = msg.encode({k: v for k, v in signals.items() if k in schema.Messages[name].Signals})
                 else:
                     data = bytes(car.rng.getrandbits(8) for _ in range(msg.length))
                 write_packet(out, msg.frame_id, tick_ms, data)

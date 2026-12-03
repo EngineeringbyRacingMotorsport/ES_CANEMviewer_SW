@@ -5,7 +5,7 @@
 # Usage, from any folder:
 #     ./tasks.sh venv
 #     ./tasks.sh run
-#     ./tasks.sh gen-example
+#     ./tasks.sh gen-example [json_path] [out_path]
 #     ./tasks.sh plot [json_path] [data_path]
 #     ./tasks.sh live [--list] [--interface ...] [--channel ...] [...]
 #     ./tasks.sh replay [recording]
@@ -42,7 +42,7 @@ case "$recipe" in
         "$venv_python" -m src.main
         ;;
     gen-example)
-        "$venv_python" -m tools.gen_example
+        "$venv_python" -m tools.gen_example "$@"
         ;;
     plot)
         "$venv_python" -m tools.plot "$@"
