@@ -43,6 +43,7 @@ from .dashboard import (
 from .dashboard import default_path as dashboards_path
 from .derived import Derived, DerivedStore, default_path
 from .formula import CONSTANTS, FUNCTIONS, Formula, FormulaError, is_discrete, read_window
+from .sdc import reordered, resolve_order
 from .userfile import app_data_dir, read_json, write_json
 from .utils import unwrap
 from can.typechecking import AutoDetectedConfig
@@ -2261,6 +2262,133 @@ def build_temperatures(parent_frame, signals):
     for signal in signals:
         ttk.Label(tempframe, text=signal).pack()
 
+SDC_CLOSED, SDC_OPEN = "#2E9E44", "#D9363E"
+# The relays at the end of the SDC, in parallel: name, real state, intended state
+SDC_RELAYS = (("AIR+", "TpDIGsairp", "TpDIGiairp"), ("Precàrrega", "TpDIGspre", "TpDIGipre"), ("AIR−", "TpDIGsairn", "TpDIGiairn"))
+SDC_RELAY_MESSAGE = "TSALGreen"
+
+
+def build_sdc(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callable[[], None]:
+    """The shutdown circuit: each SDC point as a switch, closed (1) or open (0),
+    in the order the user sets, then the AIRs and precharge relay in parallel"""
+    points = {signal: (board, message) for board, messages in signals.items()
+              for message, names in messages.items() for signal in names if "SDC" in signal}
+    has_relays = any(SDC_RELAY_MESSAGE in messages for messages in signals.values())
+    order = resolve_order(read_settings().get("sdc_order"), list(points))
+    state: dict = {"editing": False, "drag": None, "values": None, "slot": 100.0}
+    LEFT, Y = 20, 190
+
+    bar = ttk.Frame(parent_frame)
+    bar.pack(fill="x", padx=20, pady=(12, 0))
+    edit_button = ttk.Button(bar, text="✎ Edita l'ordre", bootstyle="primary-outline", cursor="hand2", command=lambda: toggle())
+    edit_button.pack(side="right")
+    note = ttk.Label(bar, bootstyle="danger")
+    note.pack(side="right", padx=10)
+    box = tk.Canvas(parent_frame, height=380, highlightthickness=0)
+    box.pack(fill="x", padx=20, pady=10)
+
+    def switch(x0: float, x1: float, y: float, value, c: dict[str, str]) -> None:
+        """Wire from x0 to x1 with a switch in the middle: shut and green when
+        closed, lifted and red when open, lifted and grey with no data"""
+        colour = c["muted"] if value is None else SDC_CLOSED if value else SDC_OPEN
+        cx = (x0 + x1) / 2
+        box.create_line(x0, y, cx - 18, y, fill=c["strong"], width=2)
+        box.create_line(cx + 18, y, x1, y, fill=c["strong"], width=2)
+        for x in (cx - 18, cx + 18):
+            box.create_oval(x - 3, y - 3, x + 3, y + 3, fill=colour, outline=colour)
+        box.create_line(cx - 18, y, *((cx + 18, y) if value else (cx + 13, y - 18)), fill=colour, width=3)
+
+    def draw() -> None:
+        c = ink()
+        box.delete("all")
+        box.configure(background=c["bg"])
+        width = box.winfo_width()
+        if width < 100:
+            return  # not laid out yet
+        values = state["values"] or {}
+        bold = ("TkDefaultFont", 10, "bold")
+        for i, (text, colour) in enumerate((("Tancat (1)", SDC_CLOSED), ("Obert (0)", SDC_OPEN), ("Sense dades", c["muted"]))):
+            x = LEFT + i * 130
+            box.create_rectangle(x, 14, x + 12, 26, fill=colour, outline="")
+            box.create_text(x + 18, 20, text=text, anchor="w", fill=c["fg"])
+
+        # shortcut: one row of points; wrap it if many more SDC points are ever added
+        slot = state["slot"] = max(80, min(130, (width - LEFT - (360 if has_relays else 20)) / max(len(order), 1)))
+        for i, name in enumerate(order):
+            x0 = LEFT + i * slot
+            switch(x0, x0 + slot, Y, values.get(name), c)
+            box.create_text(x0 + slot / 2, Y + 26, text=name, fill=c["fg"], font=("TkDefaultFont", 9))
+            box.create_text(x0 + slot / 2, Y + 42, text=points[name][0], fill=c["muted"], font=("TkDefaultFont", 8))
+            if state["editing"]:
+                box.create_rectangle(x0 + 3, Y - 34, x0 + slot - 3, Y + 54, outline=c["muted"], dash=(4, 3))
+
+        if has_relays:
+            end = LEFT + len(order) * slot
+            split = end + 30
+            rows = (Y - 100, Y, Y + 100)
+            box.create_line(end, Y, split, Y, fill=c["strong"], width=2)
+            box.create_line(split, rows[0], split, rows[-1], fill=c["strong"], width=2)
+            warn = "#FFC107" if is_dark() else "#9A6700"
+            for (label, real, intended), y in zip(SDC_RELAYS, rows):
+                have, want = values.get(real), values.get(intended)
+                switch(split, split + 90, y, have, c)
+                box.create_text(split + 100, y - 9, text=label, anchor="w", fill=c["fg"], font=bold)
+                box.create_text(split + 100, y + 10, anchor="w", fill=c["muted"],
+                                text="ordre: —" if want is None else f"ordre: {'tancat' if want else 'obert'}")
+                if have is not None and want is not None and bool(have) != bool(want):
+                    box.create_text(split + 100, y + 30, anchor="w", text="⚠ ordre ≠ estat", fill=warn, font=bold)
+
+    def gap_at(x: float) -> int:
+        return min(max(round((x - LEFT) / state["slot"]), 0), len(order))
+
+    def press(event: tk.Event) -> None:
+        i = int((event.x - LEFT) // state["slot"])
+        if state["editing"] and 0 <= i < len(order) and abs(event.y - Y) < 55:
+            state["drag"] = order[i]
+
+    def motion(event: tk.Event) -> None:
+        if state["drag"]:
+            box.delete("marker")
+            x = LEFT + gap_at(event.x) * state["slot"]
+            box.create_line(x, Y - 40, x, Y + 58, fill=ink()["primary"], width=3, tags="marker")
+
+    def release(event: tk.Event) -> None:
+        if state["drag"]:
+            order[:] = reordered(order, state["drag"], gap_at(event.x))
+            state["drag"] = None
+            draw()
+
+    def toggle() -> None:
+        if state["editing"]:
+            try:
+                write_json(settings_path(), {**read_settings(), "sdc_order": order})
+                note["text"] = ""
+            except OSError as err:
+                note["text"] = f"No s'ha pogut desar l'ordre: {err}"
+        state["editing"] = editing = not state["editing"]
+        edit_button.configure(text="✓ Fet" if editing else "✎ Edita l'ordre", bootstyle="primary" if editing else "primary-outline")
+        box.configure(cursor="fleur" if editing else "")
+        draw()
+
+    def refresh() -> None:
+        """The latest value of each point and relay at the time shown"""
+        phase = get_phase(view_time) or Phase.I
+        messages = {message for _, message in points.values()} | ({SDC_RELAY_MESSAGE} if has_relays else set())
+        values = {name: value for message in messages for name, (value, _) in get_latest_state(phase, message, view_time).items()}
+        if values != state["values"]:
+            state["values"] = values
+            if not state["drag"]:
+                draw()
+
+    box.bind("<Configure>", lambda event: draw())
+    box.bind("<ButtonPress-1>", press)
+    box.bind("<B1-Motion>", motion)
+    box.bind("<ButtonRelease-1>", release)
+    theme_listeners.append(draw)
+    refresh()
+    return refresh
+
+
 def build_appearance(parent_frame) -> None:
     """Aparença: light or dark, applied at once and kept for the next start"""
     box = ttk.Labelframe(parent_frame, text="Mode", padding=12)
@@ -2283,7 +2411,7 @@ def build_appearance(parent_frame) -> None:
 
 def create_app():
     dark = read_settings().get("theme") == "dark"
-    root = ttk.Window(themename=THEME_BASES[DARK_THEME if dark else LIGHT_THEME][0])
+    root = ttk.Window(themename=THEME_BASES[DARK_THEME if dark else LIGHT_THEME][0], iconphoto=str(ICONS_DIR / "app.png"))
     register_themes()
     apply_theme(dark)
     root.title("CANEM Viewer")
@@ -2327,6 +2455,8 @@ def create_app():
                 refresh_trafficlight = build_trafficlight(sub_frame, dict_signals)
             if sub_title == "Gràfics":
                 refresh_grafics = build_grafics(sub_frame, dict_signals)
+            if sub_title == "SDC":
+                refresh_sdc = build_sdc(sub_frame, dict_signals)
             if sub_title == "Font de dades":
                 build_sources(sub_frame)
             if sub_title == "Aparença":
@@ -2338,6 +2468,7 @@ def create_app():
         refresh_bottom_bar()
         refresh_trafficlight()
         refresh_grafics()
+        refresh_sdc()
 
     def show_source() -> None:
         source_label["text"] = source.label()
