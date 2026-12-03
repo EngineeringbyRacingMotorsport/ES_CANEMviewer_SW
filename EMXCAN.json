@@ -469,7 +469,7 @@
             "FrontECU"
           ]
         },
-        "FpSTAphase": {
+        "FpDIGphase": {
           "StartBit": 5,
           "Length": 3,
           "Comment": "Vehicle phase: Idle, Precharge, TS active, Ready-to-drive",

@@ -28,8 +28,8 @@ venv:
 run:
     {{ VENV_PYTHON_PATH }} -m src.main
 
-gen-example:
-    {{ VENV_PYTHON_PATH }} -m tools.gen_example
+gen-example *ARGS:
+    {{ VENV_PYTHON_PATH }} -m tools.gen_example {{ ARGS }}
 
 plot *ARGS:
     {{ VENV_PYTHON_PATH }} -m tools.plot {{ ARGS }}

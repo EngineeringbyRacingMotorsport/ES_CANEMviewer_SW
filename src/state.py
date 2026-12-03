@@ -18,7 +18,7 @@ class Phase(Enum):
 
 
 PHASE_MESSAGE = "FrontECU_M2"
-PHASE_SIGNAL = "FpSTAphase"
+PHASE_SIGNAL = "FpDIGphase"
 
 
 ## Phase sent by the FrontECU, the latest one or the one at the given time.

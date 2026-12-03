@@ -25,6 +25,8 @@ from .schema import (
     set_connection,
 )
 from .state import (
+    PHASE_MESSAGE,
+    PHASE_SIGNAL,
     Phase,
     State,
     get_last_samples,
@@ -45,7 +47,7 @@ from .derived import Derived, DerivedStore, default_path
 from .formula import CONSTANTS, FUNCTIONS, Formula, FormulaError, is_discrete, read_window
 from .sdc import reordered, resolve_order
 from .userfile import app_data_dir, read_json, write_json
-from .utils import unwrap
+from .utils import read_text_file, unwrap
 from can.typechecking import AutoDetectedConfig
 from collections.abc import Callable
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
@@ -73,7 +75,7 @@ KEY_VALUES = [
 ]
 
 ICONS_DIR = Path(__file__).parent / "icons"
-SCHEMA_PATH = "EMXCAN.json"
+SCHEMA_PATH = "EMXCAN.json"  # used until another is chosen in Configuració > Font de dades
 
 # Light or dark, chosen in Configuració > Aparença and kept for the next start
 LIGHT_THEME, DARK_THEME = "canem-light", "canem-dark"
@@ -136,6 +138,26 @@ def read_settings() -> dict:
     except OSError:
         return {}  # unreadable and can't be moved aside: the defaults, nothing lost
     return data or {}
+
+
+def check_schema(path: str) -> None:
+    """Raises OSError or ValueError if the app can't start with this signals file"""
+    messages = Schema.model_validate_json(read_text_file(path)).Messages
+    needed = [*KEY_VALUES, TSAL_GREEN, TSAL_RED, (PHASE_MESSAGE, PHASE_SIGNAL)]
+    if missing := [s for m, s in needed if m not in messages or s not in messages[m].Signals]:
+        raise ValueError(f"hi falten senyals: {', '.join(missing)}")
+
+
+def chosen_schema() -> str:
+    """The signals file chosen in the settings, or the default if it can't be used"""
+    path = read_settings().get("schema")
+    try:
+        if isinstance(path, str):
+            check_schema(path)
+            return path
+    except (OSError, ValueError) as err:
+        print(f"Error: {path}: {err}")
+    return SCHEMA_PATH
 
 
 def register_themes() -> None:
@@ -2435,6 +2457,35 @@ def build_sdc(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callabl
     return refresh
 
 
+def build_schema_choice(parent_frame, in_use: str) -> None:
+    """Fitxer de senyals: the JSON the data is decoded with, from the next start"""
+    box = ttk.Labelframe(parent_frame, text="Fitxer de senyals (JSON)", padding=(12, 6))
+    box.pack(fill="x", padx=20, pady=(0, 12), anchor="nw")
+    choice = ttk.Combobox(box, state="readonly", width=30, values=sorted(p.name for p in Path().glob("*.json")))
+    choice.set(in_use)
+    choice.pack(side="left")
+    note = ttk.Label(box, wraplength=700)  # beside it, to fit the smallest window
+    note.pack(side="left", padx=10)
+
+    saved = in_use
+
+    def choose(_) -> None:
+        nonlocal saved
+        name = choice.get()
+        try:
+            check_schema(name)
+            write_json(settings_path(), {**read_settings(), "schema": name})
+        except (OSError, ValueError) as err:
+            choice.set(saved)
+            note.configure(text=f"No es pot fer servir {name}: {err}", bootstyle="danger")
+            return
+        saved = name
+        note.configure(text="" if name == in_use else f"{name} es farà servir quan tornis a obrir l'aplicació.",
+                       bootstyle="default")
+
+    choice.bind("<<ComboboxSelected>>", choose)
+
+
 def build_appearance(parent_frame) -> None:
     """Aparença: light or dark, applied at once and kept for the next start"""
     box = ttk.Labelframe(parent_frame, text="Mode", padding=12)
@@ -2472,7 +2523,8 @@ def create_app():
     ttk.Style().configure("TButton", focusthickness=0)
 
     # Carrega de dades
-    dict_signals = signals_by_board(unwrap(get_schema(SCHEMA_PATH)))
+    schema_path = chosen_schema()
+    dict_signals = signals_by_board(unwrap(get_schema(schema_path)))
 
     # Estructura de navegació
     mainmenu = {
@@ -2510,6 +2562,7 @@ def create_app():
                 refresh_sdc = build_sdc(sub_frame, dict_signals)
             if sub_title == "Font de dades":
                 build_sources(sub_frame)
+                build_schema_choice(sub_frame, schema_path)
             if sub_title == "Aparença":
                 build_appearance(sub_frame)
             if sub_title == "Temperatures":

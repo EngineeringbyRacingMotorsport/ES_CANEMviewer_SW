@@ -4,7 +4,7 @@ PowerShell version of the Justfile, for machines without just.
 Usage, from any folder:
     .\tasks.ps1 venv
     .\tasks.ps1 run
-    .\tasks.ps1 gen-example
+    .\tasks.ps1 gen-example [json_path] [out_path]
     .\tasks.ps1 plot [json_path] [data_path]
     .\tasks.ps1 live [--list] [--interface ...] [--channel ...] [...]
     .\tasks.ps1 replay [recording]
@@ -50,7 +50,7 @@ try {
             Invoke-Native $VenvPython -m src.main
         }
         "gen-example" {
-            Invoke-Native $VenvPython -m tools.gen_example
+            Invoke-Native $VenvPython -m tools.gen_example @RecipeArgs
         }
         "plot" {
             Invoke-Native $VenvPython -m tools.plot @RecipeArgs
