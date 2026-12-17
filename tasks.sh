@@ -9,6 +9,7 @@
 #     ./tasks.sh plot [json_path] [data_path]
 #     ./tasks.sh live [--list] [--interface ...] [--channel ...] [...]
 #     ./tasks.sh replay [recording]
+#     ./tasks.sh build
 
 set -euo pipefail
 
@@ -53,8 +54,12 @@ case "$recipe" in
     replay)
         "$venv_python" -m tools.replay "$@"
         ;;
+    build)
+        "$venv_pip" install -r requirements-build.txt
+        "$venv_python" -m PyInstaller --noconfirm CANEMviewer.spec
+        ;;
     *)
-        echo "Unknown recipe '$recipe'. Available recipes: venv, run, gen-example, plot, live, replay" >&2
+        echo "Unknown recipe '$recipe'. Available recipes: venv, run, gen-example, plot, live, replay, build" >&2
         exit 1
         ;;
 esac

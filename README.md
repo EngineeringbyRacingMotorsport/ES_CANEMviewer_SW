@@ -43,3 +43,11 @@ opened with `just plot`, which also opens CANalyzer (`.blf`, `.asc`), PCAN-View
 2. The PCBUSB library from [mac-can.com](https://www.mac-can.com).
 3. The kernel driver is built in; bring the interface up first with
    `sudo ip link set can0 up type can bitrate 500000`.
+
+# Building the .exe
+
+After `just venv`, run `just build` (or `./tasks.sh build`, `.\tasks.ps1 build`).
+It leaves the app in `dist/CANEMviewer.zip`, which runs without Python: unzip it
+and open `CANEMviewer.exe`, keeping it next to its `_internal` folder. The
+signals JSONs in the project's folder go inside, so build it again when they
+change. PyInstaller builds only for the OS it runs on.
