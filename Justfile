@@ -39,3 +39,7 @@ live *ARGS:
 
 replay *ARGS:
     {{ VENV_PYTHON_PATH }} -m tools.replay {{ ARGS }}
+
+build:
+    {{ VENV_PIP_PATH }} install -r requirements-build.txt
+    {{ VENV_PYTHON_PATH }} -m PyInstaller --noconfirm CANEMviewer.spec

@@ -8,6 +8,7 @@ Usage, from any folder:
     .\tasks.ps1 plot [json_path] [data_path]
     .\tasks.ps1 live [--list] [--interface ...] [--channel ...] [...]
     .\tasks.ps1 replay [recording]
+    .\tasks.ps1 build
 #>
 
 # No [Parameter] attributes, so that arguments for the recipe (even ones starting
@@ -61,8 +62,12 @@ try {
         "replay" {
             Invoke-Native $VenvPython -m tools.replay @RecipeArgs
         }
+        "build" {
+            Invoke-Native $VenvPip install -r requirements-build.txt
+            Invoke-Native $VenvPython -m PyInstaller --noconfirm CANEMviewer.spec
+        }
         default {
-            throw "Unknown recipe '$Recipe'. Available recipes: venv, run, gen-example, plot, live, replay"
+            throw "Unknown recipe '$Recipe'. Available recipes: venv, run, gen-example, plot, live, replay, build"
         }
     }
 } finally {
