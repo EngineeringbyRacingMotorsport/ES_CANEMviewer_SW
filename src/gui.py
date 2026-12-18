@@ -38,6 +38,7 @@ from .state import (
     get_phase_changes,
     get_samples_between,
 )
+from .cursor import Entry, GraphCursor
 from .dashboard import (
     DEFAULT_NAME, DEFAULT_WINDOW, GRAPH_KINDS, GRID, KINDS, Dashboard, DashboardStore, DerivedLine,
     FormulaLine, GraphLine, Place, RawLine, Tile, default_dashboard, fits, moved, resized, span, to_json,
@@ -346,11 +347,20 @@ def clickable(widget: tk.Widget, command: Callable[[], None]) -> None:
 
 def format_value(signal: Signal, value: int | float) -> str:
     # Integers in full; floats without the noise of their binary representation
-    text = str(value) if isinstance(value, int) else f"{value:.10g}"
+    text = str(int(value)) if float(value).is_integer() else f"{value:.10g}"
     choices = signal.choice_labels()
     if value in choices:
         text += f" ({choices[value]})"
     return text
+
+
+def value_text(signal: Signal | None, unit: str) -> Callable[[float], str]:
+    """How a graph's cursor shows the values of a received signal, or of a formula (None)"""
+    return lambda value: f"{format_value(signal, value) if signal else f'{value:.6g}'} {unit}".strip()
+
+
+def short(label: str) -> str:
+    return label if len(label) <= TAG_FORMULA_CHARS else label[: TAG_FORMULA_CHARS - 1] + "…"
 
 
 def colour_tags(tree: ttk.Treeview) -> None:
@@ -405,6 +415,7 @@ def build_node_view(
     axes.grid(True, alpha=0.3)
     canvas = FigureCanvasTkAgg(figure, master=right)
     canvas.get_tk_widget().pack(fill="both", expand=True)
+    cursor = GraphCursor(canvas, axes)
     ttk.Label(controls, text="Últims").pack(side="left")
     count = ttk.Spinbox(controls, from_=10, to=5000, increment=50, width=6, command=lambda: draw())
     count.set(200)
@@ -436,6 +447,9 @@ def build_node_view(
         samples = get_last_samples(message, signal, limit, view_time)
         line.set_data([t / 1000 for t, _ in samples], [v for _, v in samples])
         unit = schema.Messages[message].Signals[signal].Unit
+        newest = current_time()
+        cursor.show([Entry(signal, value_text(schema.Messages[message].Signals[signal], unit), line)],
+                    None if newest is None else newest / 1000)
         axes.set_title(signal)
         axes.set_ylabel(unit)
         theme_axes(figure, axes)  # every draw, so it follows a change of theme
@@ -598,7 +612,10 @@ class Graph(TileView):
         self.canvas = FigureCanvasTkAgg(self.figure, master=self.box)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         self.canvas.mpl_connect("resize_event", lambda _: self.fit_margins())
+        self.cursor = GraphCursor(self.canvas, self.axes)
         self.artists: list = []  # the matplotlib line of each item
+        self.entries: list[Entry] = []  # each item as the cursor's box shows it
+        self.x_entry: tuple[str, Callable[[float], str]] | None = None  # the same for an X–Y graph's X
         self.resolved: dict[GraphLine, Formula | FormulaError] = {}  # for formula lines, and every X–Y line
         self.resolved_x: Formula | None = None
         self.drawn: tuple[int, int, int] | None = None  # (start, end, newest) last drawn
@@ -664,11 +681,19 @@ class Graph(TileView):
         self.axes.yaxis.get_offset_text().set(fontsize=7, ha="right")
         self.axes.set_xlabel("Temps (s)", loc="right")
         self.artists = []
+        self.entries = []
+        self.x_entry = None
+        self.cursor.show([], None)
         self.resolved = {}
         self.resolved_x = None
+
+        def signal_of(item: GraphLine, error: str | None) -> Signal | None:
+            return schema.Messages[item.message].Signals[item.signal] if isinstance(item, RawLine) and error is None else None
+
         if xy and self.x is not None:
             label, unit, formula, error = describe(self.x, self.store, schema)
             self.resolved_x = formula
+            self.x_entry = short(label), value_text(signal_of(self.x, error), unit)
             self.axes.set_xlabel(f"{label} [{unit}]" if unit else label, loc="right")
             self.add_tag(self.x, f"⚠ X: {label}" if error else f"X: {label}", error, self.remove_x)
         if not self.items:
@@ -692,7 +717,7 @@ class Graph(TileView):
             else:
                 self.resolved[item] = formula
                 discrete = is_discrete(formula, schema)
-            tag = label if len(label) <= TAG_FORMULA_CHARS else label[: TAG_FORMULA_CHARS - 1] + "…"
+            tag, text = short(label), value_text(signal_of(item, error), unit)
             if unit:
                 label = f"{label} [{unit}]"
                 if unit not in units:
@@ -704,6 +729,7 @@ class Graph(TileView):
                 (line,) = self.axes.plot([], [], linewidth=1, label=label,
                                          drawstyle="steps-post" if discrete else "default")
             self.artists.append(line)
+            self.entries.append(Entry(tag, text, line))
             self.add_tag(item, f"⚠ {tag}" if error else tag, error, lambda item=item: self.remove(item))
         self.axes.set_ylabel(", ".join(units))
         # Large values (a power in W) show as ×10ⁿ, as their full digits don't
@@ -745,7 +771,7 @@ class Graph(TileView):
                 x_times, x_values = read_window(self.resolved_x, schema, start, end)
             except Exception as e:
                 print(f"Error: {self.resolved_x.text}: {e}")
-        for item, line in zip(self.items, self.artists):
+        for item, line, entry in zip(self.items, self.artists, self.entries):
             formula = self.resolved.get(item)
             try:
                 if self.kind == "X–Y":
@@ -756,6 +782,7 @@ class Graph(TileView):
                     times, values = read_window(formula, schema, start, end)
                     index = np.searchsorted(x_times, times, side="right") - 1
                     line.set_data(np.where(index >= 0, x_values[np.maximum(index, 0)], np.nan), values)
+                    entry.times = times / 1000
                 elif isinstance(item, RawLine) and formula is None:  # received as is, read directly
                     samples = get_samples_between(item.message, item.signal, start, end)
                     line.set_data([t / 1000 for t, _ in samples], [v for _, v in samples])
@@ -776,6 +803,7 @@ class Graph(TileView):
             # The y axis fits the values shown
             self.axes.relim()
             self.axes.autoscale_view(scalex=False)
+        self.cursor.show(self.entries, None if self.kind == "X–Y" else end / 1000, self.x_entry)
         # Drawn now rather than when idle, so the caller can time it
         self.canvas.draw()
 
@@ -830,7 +858,7 @@ class ValueTile(TileView):
         if self.value is None:
             return "—"
         if self.signal is not None:
-            text = format_value(self.signal, int(self.value) if float(self.value).is_integer() else self.value)
+            text = format_value(self.signal, self.value)
         else:
             text = f"{self.value:.1f}"
         return f"{text} {self.unit}".strip()
