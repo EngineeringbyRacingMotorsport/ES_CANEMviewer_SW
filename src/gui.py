@@ -3243,6 +3243,8 @@ def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: st
     wrong: set[SignalKey] = set()  # those edited that can't be saved
     shown: list[SignalKey] = []  # the signal in the table, if any
     refreshers: list[Callable[[], None]] = []  # update the open table after a change
+    clipboard: list[tuple[SignalKey, list[RuleRow]]] = []  # the signal copied, if any
+    before_paste: dict[SignalKey, list[RuleRow]] = {}  # what the last paste replaced, while it can be undone
 
     def signal_of(key: SignalKey) -> Signal:
         return schema.Messages[key[0]].Signals[key[1]]
@@ -3266,7 +3268,11 @@ def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: st
     search = search_entry(left)
     ttk.Label(left, text="✓ amb regles   — sense   ✎ canviat   ⚠ per corregir", bootstyle="secondary",
               font=("TkDefaultFont", 8)).pack(side="bottom", anchor="w", pady=(4, 0))
-    tree = ttk.Treeview(left, columns=("rules",), selectmode="browse")
+    ttk.Label(left, text="Ctrl+C copia   Ctrl+V enganxa   Ctrl+Z desfà", bootstyle="secondary",
+              font=("TkDefaultFont", 8)).pack(side="bottom", anchor="w")
+    note = ttk.Label(left, wraplength=px(300), justify="left")  # what copying or pasting did
+    note.pack(side="bottom", anchor="w", pady=(4, 0))
+    tree = ttk.Treeview(left, columns=("rules",), selectmode="extended")
     tree.heading("#0", text="Senyal", anchor="w")
     tree.heading("rules", text="Regles", anchor="center")
     tree.column("#0", width=px(230))
@@ -3321,6 +3327,7 @@ def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: st
 
     def store(key: SignalKey, rows: list[RuleRow]) -> None:
         """Keeps the rows as an edit, unless they're the same as in the file"""
+        before_paste.clear()
         signal = signal_of(key)
         found, missing = problems([row.text for row in rows], signal.domain())
         bad = bool(missing) or any(found)
@@ -3349,26 +3356,6 @@ def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: st
 
         head = ttk.Frame(right)
         head.pack(fill="x", pady=(0, 6))
-        # The whole table to another signal with the same kind of table
-        alike = {f"{name} · {message}": (message, name)
-                 for messages_of in signals.values() for message, names in messages_of.items() for name in names
-                 if (message, name) != key and has_value_rows(signal_of((message, name))) == by_value
-                 and (not by_value or value_conditions(signal_of((message, name))) == value_conditions(signal))}
-
-        def copy_table() -> None:
-            store(alike[target.get()], [RuleRow(row.text, list(row.states)) for row in rows])
-            copy_button.configure(text="✓ Copiat")
-
-        def can_copy(*_: object) -> None:
-            copy_button.configure(text="Copia", state="normal" if target.get() else "disabled")
-
-        copy_button = ttk.Button(head, text="Copia", width=9, bootstyle="secondary-outline", cursor="hand2", state="disabled", command=copy_table)
-        copy_button.pack(side="right")
-        target = ttk.Combobox(head, state="readonly", width=30, values=sorted(alike, key=str.lower))
-        target.pack(side="right", padx=6)
-        target.bind("<<ComboboxSelected>>", can_copy)
-        refreshers.append(can_copy)  # changed since it was copied
-        ttk.Label(head, text="Copia a:").pack(side="right")
         ttk.Label(head, text=key[1], font=("TkDefaultFont", 12, "bold")).pack(side="left")
         ends = sorted((domain.value(domain.raw_min), domain.value(domain.raw_max)))
         about = [key[0], f"de {number_text(ends[0])} a {number_text(ends[1])} {signal.Unit}".strip()]
@@ -3556,6 +3543,67 @@ def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: st
             if rows and not rows[-1].text:
                 entries[-1].focus_set()
 
+    def selected() -> list[SignalKey]:
+        """The signals selected, with those under the messages and boards selected"""
+        found: list[SignalKey] = []
+        items = list(tree.selection())
+        while items:
+            item = items.pop(0)
+            if item in keys:
+                found.append(keys[item])
+            items[:0] = tree.get_children(item)
+        return list(dict.fromkeys(found))
+
+    def copy(_: tk.Event) -> str:
+        chosen = selected()
+        if len(chosen) != 1:
+            note["text"] = "Tria un sol senyal per copiar"
+            return "break"
+        key = chosen[0]
+        if key in wrong:
+            note["text"] = f"Corregeix {key[1]} abans de copiar-lo"
+        elif not rows_for(key) or (key not in edited and signal_of(key).Viewer.Limits is None):
+            note["text"] = f"{key[1]} no té regles"
+        else:
+            clipboard[:] = [(key, [RuleRow(row.text, list(row.states)) for row in rows_for(key)])]
+            note["text"] = f"Copiat: {key[1]}"
+        return "break"
+
+    def same_table(a: Signal, b: Signal) -> bool:
+        if has_value_rows(a) and has_value_rows(b):
+            return value_conditions(a) == value_conditions(b)
+        return has_value_rows(a) == has_value_rows(b)
+
+    def paste(_: tk.Event) -> str:
+        if not clipboard:
+            note["text"] = "Primer copia un senyal amb Ctrl+C"
+            return "break"
+        source, rows = clipboard[0]
+        chosen = [key for key in selected() if key != source]
+        targets = [key for key in chosen if same_table(signal_of(source), signal_of(key))]
+        replaced = {key: rows_for(key) for key in targets}
+        for key in targets:
+            store(key, [RuleRow(row.text, list(row.states)) for row in rows])
+        if targets:
+            before_paste.update(replaced)  # after store(), which forgets the previous paste
+        skipped = len(chosen) - len(targets)
+        done = f"Enganxat a {len(targets)} {'senyal' if len(targets) == 1 else 'senyals'}" if targets else "No s'ha enganxat"
+        if skipped:
+            done += f" · {skipped} {'omès' if skipped == 1 else 'omesos'}: taula diferent"
+        note["text"] = done if chosen else "Tria els senyals on enganxar"
+        if shown and shown[0] in targets:
+            show(shown[0])
+        return "break"
+
+    def undo(_: tk.Event) -> str:
+        replaced = dict(before_paste)
+        for key, rows in replaced.items():
+            store(key, rows)
+        note["text"] = "Desfet" if replaced else "No hi ha res per desfer"
+        if shown and shown[0] in replaced:
+            show(shown[0])
+        return "break"
+
     def save() -> bool:
         """Whether it could be saved"""
         new = {key: limits_of(rows) for key, rows in edited.items()}
@@ -3567,6 +3615,7 @@ def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: st
         for key, limits in new.items():
             signal_of(key).Viewer.Limits = limits  # used by every page from its next refresh
         edited.clear()
+        before_paste.clear()
         show_status()
         return True
 
@@ -3574,6 +3623,7 @@ def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: st
         if not messagebox.askyesno("Descarta", "Vols descartar tots els canvis sense desar?", parent=parent_frame):
             return
         edited.clear()
+        before_paste.clear()
         wrong.clear()
         show_status()
         if shown:
@@ -3589,8 +3639,8 @@ def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: st
         return False if answer is None else (save() if answer else True)
 
     def on_select(_: tk.Event) -> None:
-        selection = tree.selection()
-        key = keys.get(selection[0]) if selection else None
+        # The last one clicked, when there are several
+        key = keys.get(tree.focus()) if tree.focus() in tree.selection() else None
         if key is not None and [key] != shown:
             show(key)
 
@@ -3600,6 +3650,9 @@ def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: st
 
     ttk.Label(right, text="Tria un senyal per veure o canviar les seves regles.", bootstyle="secondary").pack(anchor="w", pady=20)
     tree.bind("<<TreeviewSelect>>", on_select)
+    # Tk's own names for Ctrl+C, V and Z, or Cmd on macOS
+    for event, action in (("<<Copy>>", copy), ("<<Paste>>", paste), ("<<Undo>>", undo)):
+        tree.bind(event, action)
     search.trace_add("write", populate)
     theme_listeners.append(recolour)
     closing_checks.append(confirm_close)

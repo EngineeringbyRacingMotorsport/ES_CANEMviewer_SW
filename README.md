@@ -50,6 +50,8 @@ Configuració > Editar fitxers sets which values of each signal are OK, a warnin
 or an error in each phase (INIT, PRE, TS, R2D). They colour Traffic light and the
 gauges in Gràfics. Signals with a few values have a row for each one; the others,
 conditions such as `> 60 i < 300`, which together must cover every value.
+In the list, Ctrl+C copies the rules of a signal and Ctrl+V pastes them to all
+those selected.
 
 They are saved in the signals JSON in use, so commit it to share them. In the
 packaged app they stay in that copy. `python -m tools.dbc_to_json` keeps them.
