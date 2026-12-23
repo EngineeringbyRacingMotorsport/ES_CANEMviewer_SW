@@ -12,7 +12,10 @@ import tkinter as tk
 import ttkbootstrap as ttk
 from ttkbootstrap.style.theme import ThemeDefinition
 import numpy as np
+import cantools
+from cantools.database.can import Database
 from tkinter import filedialog, font, messagebox, simpledialog
+from .traces import ERROR, LIVE_LIMIT, RECORD_TYPES, Frames, data_text, dbc_message, decode, id_text
 from .can import DRIVERS, CanBusReceiver, Loaded, detect_channels, read_recording, supported_interfaces
 from .schema import (
     Schema,
@@ -1921,6 +1924,7 @@ class Source:
         self.end = 0
         self.restarts: list[int] = []  # Datalogger: where the logger's clock restarted
         self.receiver: CanBusReceiver | None = None  # CAN: while connected
+        self.frames: Frames | None = None  # raw frames for Traces: CAN, or a CAN log
         self.bitrate: int | None = None  # CAN: as configured, None if left empty
         self.listeners: list[Callable[[], None]] = []  # told when the source changes
         self.tickers: list[Callable[[], None]] = []  # run on every tick
@@ -1929,6 +1933,9 @@ class Source:
         global view_time
         self.kind, self.name, self.restarts = kind, name, restarts or []
         self.start, self.end = get_oldest_time() or 0, get_newest_time() or 0
+        if kind == "Datalogger" and self.frames is not None:
+            # A CAN log: every frame, including those the JSON doesn't know, on the same zero
+            self.start, self.end = 0, self.frames.end_ms()
         # A file starts at its beginning; live data always shows the newest
         view_time = self.start if kind == "Datalogger" else None
         for listener in self.listeners:
@@ -2136,13 +2143,15 @@ def build_sources(parent_frame):
         root.configure(cursor="watch")
         root.update_idletasks()
         conn = None
+        extension = os.path.splitext(path)[1].lower()
+        raw = None if extension in (".cpf", ".sqlite") else Frames(live=False)
         try:
-            if os.path.splitext(path)[1].lower() == ".sqlite":
+            if extension == ".sqlite":
                 conn = load_database(path)
                 loaded = Loaded(get_frame_count(conn), 0, [], None)
             else:
                 conn = new_connection()
-                loaded = read_recording(path, conn)
+                loaded = read_recording(path, conn, raw)
         except Exception as e:
             if conn is not None:
                 conn.close()
@@ -2150,20 +2159,24 @@ def build_sources(parent_frame):
             return
         finally:
             root.configure(cursor="")
-        if loaded.frames == 0:
+        if loaded.frames == 0 and not (raw and raw.n):
             conn.close()
             file_error["text"] = f"{name} no té cap trama dels missatges coneguts"
             return
 
         # The data shown until now is only replaced once the file has loaded
         set_connection(conn)
+        source.frames = raw
         source.opened("Datalogger", name, loaded.restarts)
         choice.set("Datalogger")  # a file can also be opened from outside this page
         update_states()
         file_label["text"] = path
         file_error["text"] = ""
         notes = [f"{loaded.frames} trames, {format_time(source.end - source.start)}"]
-        if loaded.skipped:
+        if loaded.frames == 0:
+            notes = [f"{raw.n if raw else 0} trames, {format_time(source.end - source.start)}",
+                     "el JSON no en coneix cap: només es veuen a Traces"]
+        if loaded.skipped and loaded.frames:
             notes.append(f"{loaded.skipped} trames descartades (missatges desconeguts o que no es poden descodificar)")
         if loaded.restarts:
             notes.append(
@@ -2240,6 +2253,8 @@ def build_sources(parent_frame):
         _, can, _ = unwrap(get_all())
         conn = new_connection()
         r = CanBusReceiver(can, conn, interface, channel, int(text) if text else None, **device)
+        raw = Frames(live=True)
+        r.on_frame = raw.add
         try:
             r.start()
         except Exception as e:
@@ -2252,7 +2267,7 @@ def build_sources(parent_frame):
         receiver = r
         error["text"] = ""
         update_states()
-        source.receiver, source.bitrate = r, int(text) if text else None
+        source.receiver, source.bitrate, source.frames = r, int(text) if text else None, raw
         source.opened("CAN", adapter.get())
         file_label["text"] = "Cap fitxer obert"
         file_status["text"] = ""
@@ -2269,6 +2284,9 @@ def build_sources(parent_frame):
         except Exception as e:
             # e.g. the adapter was unplugged; keep what was received
             message = message or str(e)
+        if source.frames is not None:
+            source.frames.stop_recording()
+            source.frames.collect()
         try:
             while r.pending:
                 r.flush()
@@ -2312,6 +2330,351 @@ def build_sources(parent_frame):
     update_states()
     detect()
     return open_file
+
+
+def traces_usable() -> bool:
+    """Traces works with a connected adapter or an opened CAN log"""
+    return source.frames is not None and (source.receiver is not None or source.kind == "Datalogger")
+
+
+def count_text(n: int) -> str:
+    return f"{n:,}".replace(",", " ")
+
+
+def build_traces(parent_frame) -> Callable[[], None]:
+    """Traces: the raw frames, as PCAN-View shows them, independent of the JSON;
+    optionally named and decoded with a .dbc chosen here. Live (an adapter) or
+    following the timeline (an opened CAN log). Greyed out otherwise."""
+    notebook = parent_frame.master
+    style = ttk.Style()
+    dbc: list[Database | None] = [None]
+    row_height = [0]
+
+    def configure_style() -> None:
+        # Before the lists are made: ttkbootstrap gives a widget the plain style otherwise
+        fixed = font.nametofont("TkFixedFont")
+        row_height[0] = fixed.metrics("linespace") + px(6)
+        style.configure("Traces.Treeview", font=fixed, rowheight=row_height[0])
+
+    configure_style()
+
+    top = ttk.Frame(parent_frame)
+    top.pack(fill="x", padx=10, pady=(10, 5))
+    dbc_button = ttk.Button(top, text="Carrega .dbc…", cursor="hand2", bootstyle="secondary-outline")
+    dbc_button.pack(side="left")
+    dbc_label = ttk.Label(top, text="Sense .dbc")
+    dbc_label.pack(side="left", padx=(8, 20))
+    mode = tk.StringVar(value="id")
+    for text, value in (("Per ID", "id"), ("Cronològic", "chrono")):
+        ttk.Radiobutton(top, text=text, value=value, variable=mode, cursor="hand2",
+                        command=lambda: show_mode()).pack(side="left", padx=(0, 10))
+    record_button = ttk.Button(top, text="● Grava", cursor="hand2", bootstyle="danger-outline")
+    record_button.pack(side="right")
+    clear_button = ttk.Button(top, text="Neteja", cursor="hand2", bootstyle="secondary-outline")
+    clear_button.pack(side="right", padx=5)
+    pause_button = ttk.Button(top, text="Pausa", cursor="hand2", bootstyle="secondary-outline", width=9)
+    pause_button.pack(side="right")
+    status = ttk.Label(parent_frame, anchor="w")
+    status.pack(fill="x", padx=10)
+
+    body = ttk.Frame(parent_frame)
+    body.pack(fill="both", expand=True, padx=10, pady=(5, 10))
+
+    # Per ID: one row per id, updated in place; with a .dbc, a row opens to its signals
+    id_frame = ttk.Frame(body)
+    id_tree = ttk.Treeview(id_frame, columns=("id", "name", "dlc", "data", "cycle", "count"),
+                           show="tree headings", selectmode="browse", style="Traces.Treeview")
+    id_bar = ttk.Scrollbar(id_frame, orient="vertical", command=id_tree.yview)
+    id_tree.configure(yscrollcommand=id_bar.set)
+    id_bar.pack(side="right", fill="y")
+    id_tree.pack(fill="both", expand=True)
+
+    # Cronològic: one row per frame. Only the rows on screen exist; `first` is
+    # the frame shown in the top row, counted from the start (Frames.start)
+    chrono_frame = ttk.Frame(body)
+    chrono_tree = ttk.Treeview(chrono_frame, columns=("time", "id", "name", "dlc", "data"),
+                               show="headings", selectmode="browse", style="Traces.Treeview")
+    chrono_bar = ttk.Scrollbar(chrono_frame, orient="vertical")
+    detail = ttk.Label(chrono_frame, anchor="w", wraplength=px(1500))
+    detail.pack(side="bottom", fill="x", pady=(5, 0))
+    chrono_bar.pack(side="right", fill="y")
+    chrono_tree.pack(fill="both", expand=True)
+
+    for tree, columns in (
+        (id_tree, (("id", "ID", 90), ("name", "Nom", 280), ("dlc", "DLC", 50), ("data", "Dades", 260),
+                   ("cycle", "Cicle ms", 90), ("count", "Recompte", 100))),
+        (chrono_tree, (("time", "Temps s", 110), ("id", "ID", 90), ("name", "Nom", 280), ("dlc", "DLC", 50),
+                       ("data", "Dades", 260))),
+    ):
+        for column, heading, width in columns:
+            right = column in ("dlc", "cycle", "count", "time")
+            tree.heading(column, text=heading, anchor="e" if right else "w")
+            tree.column(column, width=px(width), stretch=column == "data", anchor="e" if right else "w")
+    id_tree.column("#0", width=px(30), stretch=False)
+
+    state = {
+        "frames": None,  # the Frames shown, to notice a new source
+        "paused": False,
+        "follow": True,  # live: the newest frame stays in view
+        "first": 0,
+        "rows": 20,  # rows that fit in Cronològic
+        "time": object(),  # view_time last followed
+        "selected": None,  # frame (counted from the start) picked in Cronològic
+    }
+
+    def style_trees() -> None:
+        configure_style()
+        for tree in (id_tree, chrono_tree):
+            tree.tag_configure("now", background=style.colors.primary, foreground=style.colors.selectfg)
+            tree.tag_configure("signal", foreground=ink()["muted"])
+        fit_rows()
+
+    def name_of(frame_id: int, flags: int) -> str:
+        if flags & ERROR:
+            return ""
+        message = dbc_message(dbc[0], frame_id, flags)
+        return message.name if message is not None else "—"
+
+    def fit_rows(_: object = None) -> None:
+        height = chrono_tree.winfo_height()
+        if height > 1:
+            state["time"] = object()  # an opened log: centre its frame again
+            # the heading is about one row high
+            state["rows"] = max(1, height // row_height[0] - 1)
+        draw_chrono()
+
+    def visible() -> bool:
+        return traces_usable() and notebook.select() == str(parent_frame)
+
+    # Cronològic
+    def draw_chrono() -> None:
+        frames: Frames | None = state["frames"]
+        rows = state["rows"]
+        items = chrono_tree.get_children()
+        if len(items) != rows:
+            chrono_tree.delete(*items)
+            items = [chrono_tree.insert("", "end", iid=str(r)) for r in range(rows)]
+        if frames is None:
+            for item in items:
+                chrono_tree.item(item, values=(), tags=())
+            chrono_bar.set(0, 1)
+            return
+        n = frames.n
+        if state["follow"]:
+            state["first"] = frames.start + n - rows
+        first = min(max(state["first"], frames.start), frames.start + max(0, n - rows))
+        state["first"] = first
+        now = frames.index_at(view_time) if not frames.live and view_time is not None else -1
+        chosen = None
+        for r, item in enumerate(items):
+            i = first - frames.start + r
+            if i >= n:
+                chrono_tree.item(item, values=(), tags=())
+                continue
+            fid, flags, dlc = int(frames.id[i]), int(frames.flags[i]), int(frames.dlc[i])
+            chrono_tree.item(item, tags=("now",) if i == now else (), values=(
+                f"{frames.t[i]:.3f}", id_text(fid, flags), name_of(fid, flags), dlc,
+                data_text(flags, dlc, frames.data[i].tobytes())))
+            if state["selected"] == frames.start + i:
+                chosen = item
+        chrono_tree.selection_set(chosen) if chosen else chrono_tree.selection_remove(chrono_tree.selection())
+        chrono_bar.set(*((0, 1) if n <= rows else ((first - frames.start) / n, (first - frames.start + rows) / n)))
+        show_detail()
+
+    def show_detail() -> None:
+        frames: Frames | None = state["frames"]
+        i = None if frames is None or state["selected"] is None else state["selected"] - frames.start
+        if i is None or not 0 <= i < frames.n:
+            detail["text"] = "Tria una trama per veure'n els senyals" if dbc[0] else ""
+            return
+        fid, flags, dlc = int(frames.id[i]), int(frames.flags[i]), int(frames.dlc[i])
+        signals = decode(dbc[0], fid, flags, frames.data[i].tobytes()[:dlc])
+        head = f"{frames.t[i]:.3f} s · {id_text(fid, flags)} {name_of(fid, flags)}"
+        detail["text"] = head + ("" if not signals else ":   " + "   ".join(f"{s} = {v}" for s, v in signals))
+
+    def scroll_to(first: int) -> None:
+        frames: Frames | None = state["frames"]
+        if frames is None:
+            return
+        state["first"] = first
+        # Back at the bottom of a live list: follow the newest again
+        state["follow"] = frames.live and not state["paused"] and first >= frames.start + frames.n - state["rows"]
+        draw_chrono()
+
+    def on_scrollbar(*args: str) -> None:
+        frames: Frames | None = state["frames"]
+        if frames is None:
+            return
+        if args[0] == "moveto":
+            scroll_to(frames.start + int(float(args[1]) * frames.n))
+        else:
+            step = state["rows"] if args[2] == "pages" else 1
+            scroll_to(state["first"] + int(args[1]) * step)
+
+    def on_wheel(event: tk.Event) -> str:
+        scroll_to(state["first"] - 3 * round(event.delta / 120))
+        return "break"
+
+    def on_pick(event: tk.Event) -> None:
+        frames: Frames | None = state["frames"]
+        item = chrono_tree.identify_row(event.y)
+        if frames is None or not item or not chrono_tree.item(item, "values"):
+            return
+        state["selected"] = state["first"] + int(item)
+        draw_chrono()
+
+    # Per ID
+    def draw_ids() -> None:
+        frames: Frames | None = state["frames"]
+        if frames is None:
+            id_tree.delete(*id_tree.get_children())
+            return
+        last = None if frames.live else (frames.index_at(view_time) if view_time is not None else frames.n - 1)
+        rows = frames.per_id(last)
+        keep = {str(row.key) for row in rows}
+        for item in id_tree.get_children():
+            if item not in keep:
+                id_tree.delete(item)
+        for position, row in enumerate(rows):
+            item = str(row.key)
+            values = (id_text(row.id, row.flags), name_of(row.id, row.flags), row.dlc,
+                      data_text(row.flags, row.dlc, row.data),
+                      "" if row.cycle_ms is None else f"{row.cycle_ms:.1f}", count_text(row.count))
+            if id_tree.exists(item):
+                id_tree.item(item, values=values)
+            else:
+                id_tree.insert("", position, iid=item, values=values)
+            signals = decode(dbc[0], row.id, row.flags, row.data[:row.dlc])
+            children = id_tree.get_children(item)
+            if len(children) != len(signals):
+                id_tree.delete(*children)
+                children = [id_tree.insert(item, "end", tags=("signal",)) for _ in signals]
+            if id_tree.item(item, "open"):
+                for child, (name, value) in zip(children, signals):
+                    id_tree.item(child, values=("", name, "", value, "", ""))
+
+    def show_mode() -> None:
+        id_frame.pack_forget()
+        chrono_frame.pack_forget()
+        (id_frame if mode.get() == "id" else chrono_frame).pack(fill="both", expand=True)
+        draw()
+
+    def draw() -> None:
+        (draw_ids if mode.get() == "id" else draw_chrono)()
+
+    def load_dbc(path: str) -> None:
+        try:
+            dbc[0] = cantools.database.load_file(path)
+        except Exception as e:
+            dbc[0] = None
+            dbc_label.configure(text=f"No s'ha pogut carregar {os.path.basename(path)}: {e}", bootstyle="danger")
+            return
+        dbc_label.configure(text=os.path.basename(path), bootstyle="default")
+        id_tree.delete(*id_tree.get_children())  # names and signals change
+        draw()
+
+    def choose_dbc() -> None:
+        path = filedialog.askopenfilename(parent=parent_frame, filetypes=[("Base de dades CAN", "*.dbc")])
+        if not path:
+            return
+        load_dbc(path)
+        if dbc[0] is not None:
+            try:
+                write_json(settings_path(), {**read_settings(), "traces_dbc": path})
+            except OSError as e:
+                dbc_label.configure(text=f"{os.path.basename(path)} (no s'ha pogut desar per a la propera vegada: {e})")
+
+    def pause() -> None:
+        state["paused"] = not state["paused"]
+        pause_button["text"] = "Continua" if state["paused"] else "Pausa"
+        state["follow"] = not state["paused"]
+        draw()
+
+    def clear() -> None:
+        if state["frames"] is not None:
+            state["frames"].clear()
+        state["selected"] = None
+        id_tree.delete(*id_tree.get_children())
+        draw()
+
+    def record() -> None:
+        frames: Frames | None = state["frames"]
+        if frames is None:
+            return
+        if frames.recording:
+            frames.stop_recording()
+            return
+        path = filedialog.asksaveasfilename(parent=parent_frame, filetypes=RECORD_TYPES, defaultextension=".trc")
+        if not path:
+            return
+        try:
+            frames.start_recording(path)
+            state["record_name"] = os.path.basename(path)
+        except Exception as e:
+            frames.record_error = f"No s'ha pogut gravar a {os.path.basename(path)}: {e}"
+
+    def show_status(frames: Frames | None) -> None:
+        live = frames is not None and frames.live
+        for button in (pause_button, clear_button, record_button):
+            button.configure(state="normal" if live else "disabled")
+        recording = live and frames.recording
+        record_button["text"] = "■ Atura" if recording else "● Grava"
+        if frames is None:
+            status.configure(text="", bootstyle="default")
+            return
+        parts = [f"{count_text(frames.n)} trames"]
+        if live and frames.start:
+            parts[0] += f" (les {count_text(LIVE_LIMIT)} últimes)"
+        if recording:
+            parts.append(f"gravant {count_text(frames.recorded)} trames a {state.get('record_name', '')}")
+        elif live and frames.recorded:
+            parts.append(f"gravades {count_text(frames.recorded)} trames a {state.get('record_name', '')}")
+        if frames.record_error:
+            parts.append(frames.record_error)
+        status.configure(text=" · ".join(parts), bootstyle="danger" if frames.record_error else "default")
+
+    def refresh() -> None:
+        usable = traces_usable()
+        frames = source.frames if usable else None
+        if frames is not None:
+            frames.collect()  # always, so a hidden tab doesn't pile them up
+        if not usable and notebook.select() == str(parent_frame):
+            notebook.select(0)
+        notebook.tab(parent_frame, state="normal" if usable else "disabled")
+        if frames is not state["frames"]:
+            # A new connection or file: times restart at zero
+            state.update(frames=frames, first=0, selected=None, follow=frames is not None and frames.live,
+                         paused=False, time=object())
+            pause_button["text"] = "Pausa"
+            id_tree.delete(*id_tree.get_children())
+            draw()
+        show_status(frames)
+        if not visible() or state["paused"]:
+            return
+        if frames is not None and not frames.live and view_time != state["time"]:
+            # The timeline moved: bring its frame to the middle
+            state["time"] = view_time
+            now = frames.index_at(view_time) if view_time is not None else frames.n - 1
+            state["first"] = frames.start + max(0, now - state["rows"] // 2)
+        draw()
+
+    dbc_button.configure(command=choose_dbc)
+    pause_button.configure(command=pause)
+    clear_button.configure(command=clear)
+    record_button.configure(command=record)
+    chrono_bar.configure(command=on_scrollbar)
+    chrono_tree.bind("<Configure>", fit_rows)
+    chrono_tree.bind("<MouseWheel>", on_wheel)
+    chrono_tree.bind("<ButtonRelease-1>", on_pick)
+    id_tree.bind("<<TreeviewOpen>>", lambda _: parent_frame.after_idle(draw_ids))
+    theme_listeners.append(style_trees)
+    style_trees()
+    saved = read_settings().get("traces_dbc")
+    if isinstance(saved, str) and os.path.exists(saved):
+        load_dbc(saved)
+    show_mode()
+    refresh()
+    return refresh
 
 
 def build_temperatures(parent_frame, signals):
@@ -2528,7 +2891,7 @@ def create_app():
 
     # Estructura de navegació
     mainmenu = {
-        "Visualitzar": ("Traffic light", "Gràfics", "BMS", "SDC", "Dinàmica","Temperatures"),
+        "Visualitzar": ("Traffic light", "Gràfics", "BMS", "SDC", "Dinàmica", "Temperatures", "Traces"),
         "Configuració": ("Font de dades", "Aparença", "Editar fitxers"),
     }
 
@@ -2567,12 +2930,15 @@ def create_app():
                 build_appearance(sub_frame)
             if sub_title == "Temperatures":
                 build_temperatures(sub_frame, dict_signals)
+            if sub_title == "Traces":
+                refresh_traces = build_traces(sub_frame)
 
     def refresh_pages() -> None:
         refresh_bottom_bar()
         refresh_trafficlight()
         refresh_grafics()
         refresh_sdc()
+        refresh_traces()
 
     def show_source() -> None:
         source_label["text"] = source.label()
