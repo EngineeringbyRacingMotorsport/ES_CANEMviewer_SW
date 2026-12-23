@@ -12,7 +12,28 @@ import tkinter as tk
 import ttkbootstrap as ttk
 from ttkbootstrap.style.theme import ThemeDefinition
 import numpy as np
+import cantools
+from cantools.database.can import Database
 from tkinter import filedialog, font, messagebox, simpledialog
+from .idlist import IdList, Line
+from .marks import Mark, Marks
+from .trace_filter import DECIMALS, FRAME_COLUMNS, ROW_COLUMNS, FrameList, TraceFilter
+from .traces import (
+    ERROR,
+    LIVE_LIMIT,
+    RECORD_TYPES,
+    Frames,
+    IdRow,
+    Stream,
+    data_text,
+    dbc_message,
+    decode,
+    decode_streams,
+    expected_length,
+    id_text,
+    mux_bits,
+    size_of,
+)
 from .can import DRIVERS, CanBusReceiver, Loaded, detect_channels, read_recording, supported_interfaces
 from .schema import (
     Schema,
@@ -54,6 +75,7 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 POLL_MS = 200
+MARK_COLOUR = "#D6336C"  # markers of Traces; none of the phases' colours
 STATE_COLOURS = {State.OK: "lightgreen", State.WARNING: "#FFE08A", State.CRITICAL: "#FF8A80"}
 NO_DATA_COLOUR = "#E0E0E0"
 PHASE_NAMES = {Phase.I: "INIT", Phase.P: "PRE", Phase.T: "TS", Phase.R: "R2D"}
@@ -1015,6 +1037,10 @@ def build_timeline(parent_frame) -> None:
                         box.create_text(x + 3, 2, text=f"{ms // 60_000}:00", anchor="nw", font=("TkDefaultFont", 7), fill="black")
             for restart in source.restarts:
                 box.create_line(x_of(restart), 0, x_of(restart), height, fill="red", width=2, dash=(3, 2))
+            for mark in source.marks.items if source.marks is not None else ():
+                x = x_of(source.start + mark.ms)
+                box.create_line(x, 0, x, height, fill=MARK_COLOUR, width=2)
+                box.create_polygon(x, 0, x + px(11), px(5), x, px(10), fill=MARK_COLOUR)
         box.create_rectangle(TIMELINE_PAD, 0, box.winfo_width() - TIMELINE_PAD, height - 1,
                              outline=c["muted"] if active else c["faint"])
         box.create_line(0, 0, 0, height, fill=c["primary"], width=3, tags="cursor", state="hidden")
@@ -1052,8 +1078,14 @@ def build_timeline(parent_frame) -> None:
         playback.seek(source.start + ms)
 
     def pressed(event: tk.Event) -> None:
-        if source.kind == "Datalogger":
-            playback.seek(time_at(event.x))
+        if source.kind != "Datalogger":
+            return
+        # On a marker's flag, exactly to it
+        for mark in source.marks.items if source.marks is not None and event.type == tk.EventType.ButtonPress else ():
+            if -px(3) <= event.x - x_of(source.start + mark.ms) <= px(11) and event.y <= px(11):
+                playback.seek(source.start + mark.ms)
+                return
+        playback.seek(time_at(event.x))
 
     entry.bind("<Return>", typed)
     entry.bind("<KP_Enter>", typed)
@@ -1108,12 +1140,15 @@ class Playback:
         if view_time >= source.end:
             self.play(False)  # stops at the end
 
+    def redraw(self) -> None:
+        for draw, _ in self.views:
+            draw()
+
     def changed(self) -> None:
         """A new source: stop, and redraw the timelines for it"""
         self.playing = False
         self.phases = get_phase_changes() if source.kind == "Datalogger" else []
-        for draw, _ in self.views:
-            draw()
+        self.redraw()
 
 
 DERIVED_NODE = "derivats"  # tree iid of the Derivats node
@@ -1921,6 +1956,8 @@ class Source:
         self.end = 0
         self.restarts: list[int] = []  # Datalogger: where the logger's clock restarted
         self.receiver: CanBusReceiver | None = None  # CAN: while connected
+        self.frames: Frames | None = None  # raw frames for Traces: CAN, or a CAN log
+        self.marks: Marks | None = None  # the markers, whenever there are frames
         self.bitrate: int | None = None  # CAN: as configured, None if left empty
         self.listeners: list[Callable[[], None]] = []  # told when the source changes
         self.tickers: list[Callable[[], None]] = []  # run on every tick
@@ -1929,6 +1966,9 @@ class Source:
         global view_time
         self.kind, self.name, self.restarts = kind, name, restarts or []
         self.start, self.end = get_oldest_time() or 0, get_newest_time() or 0
+        if kind == "Datalogger" and self.frames is not None:
+            # A CAN log: every frame, including those the JSON doesn't know, on the same zero
+            self.start, self.end = 0, self.frames.end_ms()
         # A file starts at its beginning; live data always shows the newest
         view_time = self.start if kind == "Datalogger" else None
         for listener in self.listeners:
@@ -1960,20 +2000,30 @@ def tsal_colour(green: bool, red: bool, flash: bool) -> str:
     return TSAL_COLOURS["green" if green else "off"]
 
 
-def bus_text(samples: list[tuple[float, int, int]]) -> str:
-    """Bus load and frames/s between the oldest and newest (time s, frames, bits)"""
-    if source.receiver is None:
+def bus_load(samples: list[tuple[float, int, int]]) -> float | None:
+    """Bus load (%) between the oldest and newest (time s, frames, bits), None
+    if it can't be known yet or without a bitrate"""
+    (t0, _, bits0), (t1, _, bits1) = samples[0], samples[-1]
+    return 100 * (bits1 - bits0) / (t1 - t0) / source.bitrate if source.bitrate and t1 - t0 >= 0.5 else None
+
+
+def bus_text(samples: list[tuple[float, int, int]], highest: float) -> str:
+    """Bus load, with the highest so far, frames/s, ids and error frames"""
+    r = source.receiver
+    if r is None:
         return "CAN desconnectat"
-    (t0, frames0, bits0), (t1, frames1, bits1) = samples[0], samples[-1]
-    if t1 - t0 < 0.5:
-        return "Càrrega: … · … trames/s"
-    rate = (frames1 - frames0) / (t1 - t0)
-    load = (
-        f"Càrrega {100 * (bits1 - bits0) / (t1 - t0) / source.bitrate:.0f} %"
-        if source.bitrate
-        else "Càrrega: — (indica el bitrate)"
-    )
-    return f"{load} · {rate:,.0f} trames/s".replace(",", " ")
+    (t0, frames0, _), (t1, frames1, _) = samples[0], samples[-1]
+    ready = t1 - t0 >= 0.5
+    load = bus_load(samples)
+    marks = len(source.marks.items) if source.marks is not None else 0
+    parts = [
+        f"Càrrega {load:.0f} % (màx. {highest:.0f} %)" if load is not None
+        else "Càrrega: …" if source.bitrate else "Càrrega: — (indica el bitrate)",
+        f"{count_text(round((frames1 - frames0) / (t1 - t0)))} trames/s" if ready else "… trames/s",
+        f"{len(r.ids_seen)} ID",
+        f"{count_text(r.errors_seen)} error{'' if r.errors_seen == 1 else 's'}",
+    ]
+    return " · ".join(parts + ([f"⚑ {marks}"] if marks else []))
 
 
 def build_bottom_bar(parent_frame) -> Callable[[], None]:
@@ -1999,10 +2049,12 @@ def build_bottom_bar(parent_frame) -> Callable[[], None]:
     build_timeline(timeline)
     bus = ttk.Label(left, font=("TkDefaultFont", 12, "bold"), anchor="w")
     samples: list[tuple[float, int, int]] = []  # last second of (time s, frames, bits)
+    highest = [0.0]  # load (%) since connecting
     flash = [False]
 
     def show_mode() -> None:
         samples.clear()
+        highest[0] = 0.0
         if source.kind == "CAN":
             timeline.pack_forget()
             bus.pack(fill="both", expand=True, padx=5)
@@ -2018,7 +2070,8 @@ def build_bottom_bar(parent_frame) -> Callable[[], None]:
                 samples.append((now, r.frames_seen, r.bits_seen))
                 while now - samples[0][0] > 1.0:
                     samples.pop(0)
-            bus["text"] = bus_text(samples)
+                highest[0] = max(highest[0], bus_load(samples) or 0.0)
+            bus["text"] = bus_text(samples, highest[0])
 
         current = get_phase(view_time)
         c = ink()  # read every refresh, so a change of theme shows at once
@@ -2136,13 +2189,15 @@ def build_sources(parent_frame):
         root.configure(cursor="watch")
         root.update_idletasks()
         conn = None
+        extension = os.path.splitext(path)[1].lower()
+        raw = None if extension in (".cpf", ".sqlite") else Frames(live=False)
         try:
-            if os.path.splitext(path)[1].lower() == ".sqlite":
+            if extension == ".sqlite":
                 conn = load_database(path)
                 loaded = Loaded(get_frame_count(conn), 0, [], None)
             else:
                 conn = new_connection()
-                loaded = read_recording(path, conn)
+                loaded = read_recording(path, conn, raw)
         except Exception as e:
             if conn is not None:
                 conn.close()
@@ -2150,20 +2205,24 @@ def build_sources(parent_frame):
             return
         finally:
             root.configure(cursor="")
-        if loaded.frames == 0:
+        if loaded.frames == 0 and not (raw and raw.n):
             conn.close()
             file_error["text"] = f"{name} no té cap trama dels missatges coneguts"
             return
 
         # The data shown until now is only replaced once the file has loaded
         set_connection(conn)
+        source.frames, source.marks = raw, Marks.of_log(path) if raw is not None else None
         source.opened("Datalogger", name, loaded.restarts)
         choice.set("Datalogger")  # a file can also be opened from outside this page
         update_states()
         file_label["text"] = path
         file_error["text"] = ""
         notes = [f"{loaded.frames} trames, {format_time(source.end - source.start)}"]
-        if loaded.skipped:
+        if loaded.frames == 0:
+            notes = [f"{raw.n if raw else 0} trames, {format_time(source.end - source.start)}",
+                     "el JSON no en coneix cap: només es veuen a Traces"]
+        if loaded.skipped and loaded.frames:
             notes.append(f"{loaded.skipped} trames descartades (missatges desconeguts o que no es poden descodificar)")
         if loaded.restarts:
             notes.append(
@@ -2240,6 +2299,8 @@ def build_sources(parent_frame):
         _, can, _ = unwrap(get_all())
         conn = new_connection()
         r = CanBusReceiver(can, conn, interface, channel, int(text) if text else None, **device)
+        raw = Frames(live=True)
+        r.on_frame = raw.add
         try:
             r.start()
         except Exception as e:
@@ -2252,7 +2313,7 @@ def build_sources(parent_frame):
         receiver = r
         error["text"] = ""
         update_states()
-        source.receiver, source.bitrate = r, int(text) if text else None
+        source.receiver, source.bitrate, source.frames, source.marks = r, int(text) if text else None, raw, Marks()
         source.opened("CAN", adapter.get())
         file_label["text"] = "Cap fitxer obert"
         file_status["text"] = ""
@@ -2269,6 +2330,9 @@ def build_sources(parent_frame):
         except Exception as e:
             # e.g. the adapter was unplugged; keep what was received
             message = message or str(e)
+        stop_recording()
+        if source.frames is not None:
+            source.frames.collect()
         try:
             while r.pending:
                 r.flush()
@@ -2312,6 +2376,591 @@ def build_sources(parent_frame):
     update_states()
     detect()
     return open_file
+
+
+def traces_usable() -> bool:
+    """Traces works with a connected adapter or an opened CAN log"""
+    return source.frames is not None and (source.receiver is not None or source.kind == "Datalogger")
+
+
+def stop_recording() -> None:
+    """Ends a recording, if there's one, and leaves its markers in place"""
+    if source.frames is None or source.marks is None:
+        return
+    source.frames.stop_recording()
+    if source.frames.record_zero is not None:
+        source.marks.set_zero(round(source.frames.record_zero * 1000))
+    source.marks.stop_recording()
+
+
+def count_text(n: int) -> str:
+    return f"{n:,}".replace(",", " ")
+
+
+def build_traces(parent_frame) -> Callable[[], None]:
+    """Traces: the raw frames, as PCAN-View shows them, independent of the JSON;
+    optionally named and decoded with a .dbc chosen here. Live (an adapter) or
+    following the timeline (an opened CAN log). Greyed out otherwise."""
+    notebook = parent_frame.master
+    style = ttk.Style()
+    dbc: list[Database | None] = [None]
+    row_height = [0]
+
+    def configure_style() -> None:
+        # Before the lists are made: ttkbootstrap gives a widget the plain style otherwise
+        fixed = font.nametofont("TkFixedFont")
+        row_height[0] = fixed.metrics("linespace") + px(6)
+        style.configure("Traces.Treeview", font=fixed, rowheight=row_height[0])
+
+    configure_style()
+
+    top = ttk.Frame(parent_frame)
+    top.pack(fill="x", padx=10, pady=(10, 5))
+    dbc_button = ttk.Button(top, text="Carrega .dbc…", cursor="hand2", bootstyle="secondary-outline")
+    dbc_button.pack(side="left")
+    dbc_label = ttk.Label(top, text="Sense .dbc")
+    dbc_label.pack(side="left", padx=(8, 20))
+    mode = tk.StringVar(value="id")
+    for text, value in (("Per ID", "id"), ("Cronològic", "chrono")):
+        ttk.Radiobutton(top, text=text, value=value, variable=mode, cursor="hand2",
+                        command=lambda: show_mode()).pack(side="left", padx=(0, 10))
+    record_button = ttk.Button(top, text="● Grava", cursor="hand2", bootstyle="danger-outline")
+    record_button.pack(side="right")
+    mark_button = ttk.Button(top, text="⚑ Marca (M)", cursor="hand2", bootstyle="secondary-outline")
+    clear_button = ttk.Button(top, text="Neteja", cursor="hand2", bootstyle="secondary-outline")
+    clear_button.pack(side="right", padx=5)
+    pause_button = ttk.Button(top, text="Pausa", cursor="hand2", bootstyle="secondary-outline", width=9)
+    pause_button.pack(side="right")
+    mark_button.pack(side="right", padx=5)
+    status_row = ttk.Frame(parent_frame)
+    status_row.pack(fill="x", padx=10)
+    unfilter_button = ttk.Button(status_row, text="Treu filtres", cursor="hand2", bootstyle="secondary-outline")
+    unfilter_button.pack(side="right")
+    status = ttk.Label(status_row, anchor="w")
+    status.pack(side="left")
+    warning = ttk.Label(status_row, anchor="w", bootstyle="danger")
+    warning.pack(side="left", padx=(15, 0))
+
+    body = ttk.Frame(parent_frame)
+    body.pack(fill="both", expand=True, padx=10, pady=(5, 10))
+
+    body.columnconfigure(0, weight=1)
+    body.rowconfigure(0, weight=1)
+
+    # The filter boxes over the columns; ID, Nom, DLC and Dades are the same in both views
+    texts = {column: tk.StringVar() for column in dict.fromkeys(FRAME_COLUMNS + ROW_COLUMNS)}
+    boxes: list[tuple[str, ttk.Entry]] = []
+
+    def filter_row(parent: tk.Misc, columns: tuple[str, ...]) -> Callable[[dict[str, tuple[int, int]]], None]:
+        """A box for each column; returns the function that puts them over the columns"""
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=(0, 3))
+        made = {column: ttk.Entry(row, textvariable=texts[column]) for column in columns}
+        boxes.extend(made.items())
+        row.configure(height=made["id"].winfo_reqheight())
+
+        def place(places: dict[str, tuple[int, int]]) -> None:
+            for column, (x, width) in places.items():
+                made[column].place(x=x, y=0, width=max(width - px(6), 1), relheight=1)
+
+        return place
+
+    # Per ID: one row per id, updated in place; with a .dbc, a row opens to its signals
+    id_frame = ttk.Frame(body)
+    id_list = IdList(
+        id_frame,
+        [("id", "ID", px(90)), ("name", "Nom", px(280)), ("dlc", "DLC", px(120)), ("data", "Dades", 0),
+         ("cycle", "Cicle ms", px(100)), ("min", "Mín. ms", px(100)), ("max", "Màx. ms", px(100)),
+         ("count", "Recompte", px(110))],
+        font.nametofont("TkFixedFont"),
+        lambda: row_height[0],
+        lambda: {**ink(), "select": style.colors.selectbg, "select_text": style.colors.selectfg, "danger": style.colors.danger},
+        lambda key: line_of(key),
+        lambda key: signals_of(key),
+        filter_row(id_frame, ROW_COLUMNS),
+    )
+    id_list.pack(fill="both", expand=True)
+
+    # Cronològic: one row per frame. Only the rows on screen exist; `first` is
+    # the frame shown in the top row, counted from the start (Frames.start)
+    chrono_frame = ttk.Frame(body)
+    place_chrono_boxes = filter_row(chrono_frame, FRAME_COLUMNS)
+    chrono_tree = ttk.Treeview(chrono_frame, columns=("time", "id", "name", "dlc", "data"),
+                               show="headings", selectmode="browse", style="Traces.Treeview")
+    chrono_bar = ttk.Scrollbar(chrono_frame, orient="vertical")
+    detail = ttk.Label(chrono_frame, anchor="w", wraplength=px(1500))
+    detail.pack(side="bottom", fill="x", pady=(5, 0))
+    chrono_bar.pack(side="right", fill="y")
+    chrono_tree.pack(fill="both", expand=True)
+
+    for column, heading, width in (("time", "Temps s", 110), ("id", "ID", 90), ("name", "Nom", 280), ("dlc", "DLC", 120),
+                                   ("data", "Dades", 260)):
+        right = column in ("dlc", "time")
+        chrono_tree.heading(column, text=heading, anchor="e" if right else "w")
+        chrono_tree.column(column, width=px(width), stretch=column == "data", anchor="e" if right else "w")
+
+    # The markers, at the right once there's one
+    marks_frame = ttk.Frame(body)
+    marks_tree = ttk.Treeview(marks_frame, columns=("time", "name"), show="headings", selectmode="browse",
+                              style="Traces.Treeview")
+    for column, heading, width, anchor in (("time", "Temps", 90, "e"), ("name", "Marca", 190, "w")):
+        marks_tree.heading(column, text=heading, anchor=anchor)
+        marks_tree.column(column, width=px(width), stretch=column == "name", anchor=anchor)
+    ttk.Label(marks_frame, text="Doble clic: canvia el nom · Supr: treu-la", bootstyle="secondary").pack(side="bottom", anchor="w")
+    marks_tree.pack(fill="both", expand=True)
+
+    state = {
+        "frames": None,  # the Frames shown, to notice a new source
+        "paused": False,
+        "follow": True,  # live: the newest frame stays in view
+        "first": 0,
+        "rows": 20,  # rows that fit in Cronològic
+        "time": object(),  # view_time last followed
+        "selected": None,  # frame (counted from the start) picked in Cronològic
+        "list": None,  # the FrameList of the frames shown
+        "marks": None,  # the markers shown, to notice changes
+        "cleared": 0,  # frames taken away by Neteja, not by the limit
+    }
+    filters = [TraceFilter({}, lambda *_: "")]
+    # Per ID as last read, so scrolling while paused doesn't bring newer frames
+    now_shown: dict = {"rows": {}, "last": None, "now": 0.0, "streams": {}}
+
+    def style_trees() -> None:
+        configure_style()
+        chrono_tree.tag_configure("now", background=style.colors.primary, foreground=style.colors.selectfg)
+        id_list.restyle()
+        fit_rows()
+
+    def name_of(frame_id: int, flags: int) -> str:
+        if flags & ERROR:
+            return ""
+        message = dbc_message(dbc[0], frame_id, flags)
+        return message.name if message is not None else "—"
+
+    def fit_rows(_: object = None) -> None:
+        height = chrono_tree.winfo_height()
+        if height > 1:
+            state["time"] = object()  # an opened log: centre its frame again
+            # the heading is about a row and a half high
+            state["rows"] = max(1, int(height / row_height[0] - 1.6))
+        place_boxes()
+        draw_chrono()
+
+    def place_boxes(_: object = None) -> None:
+        x, places = 0, {}
+        for column in FRAME_COLUMNS:
+            places[column] = (x, chrono_tree.column(column, "width"))
+            x += places[column][1]
+        # Its column stretches later than this
+        places["data"] = (places["data"][0], chrono_tree.winfo_width() - places["data"][0])
+        place_chrono_boxes(places)
+
+    def dlc_text(frame_id: int, flags: int, dlc: int) -> str:
+        length = expected_length(dbc[0], frame_id, flags, dlc)
+        return str(dlc) if length is None else f"{dlc} (.dbc: {length})"
+
+    def visible() -> bool:
+        return traces_usable() and notebook.select() == str(parent_frame)
+
+    # Cronològic
+    def draw_chrono() -> None:
+        frames: Frames | None = state["frames"]
+        listed: FrameList | None = state["list"]
+        rows = state["rows"]
+        items = chrono_tree.get_children()
+        if len(items) != rows:
+            chrono_tree.delete(*items)
+            items = [chrono_tree.insert("", "end", iid=str(r)) for r in range(rows)]
+        if frames is None or listed is None:
+            for item in items:
+                chrono_tree.item(item, values=(), tags=())
+            chrono_bar.set(0, 1)
+            return
+        listed.update()
+        n = len(listed)
+        top = n - rows if state["follow"] else listed.position(state["first"])
+        top = max(0, min(top, n - rows))
+        state["top"], state["first"] = top, listed.number(top) if n else frames.start
+        now = position_now(frames, listed)
+        chosen = None
+        for r, item in enumerate(items):
+            if top + r >= n:
+                chrono_tree.item(item, values=(), tags=())
+                continue
+            number = listed.number(top + r)
+            i = number - frames.start
+            fid, flags, dlc = int(frames.id[i]), int(frames.flags[i]), int(frames.dlc[i])
+            chrono_tree.item(item, tags=("now",) if top + r == now else (), values=(
+                f"{frames.t[i]:.3f}", id_text(fid, flags), name_of(fid, flags), dlc_text(fid, flags, dlc),
+                data_text(flags, dlc, frames.data[i].tobytes())))
+            if state["selected"] == number:
+                chosen = item
+        chrono_tree.selection_set(chosen) if chosen else chrono_tree.selection_remove(chrono_tree.selection())
+        chrono_bar.set(*((0, 1) if n <= rows else (top / n, (top + rows) / n)))
+        show_detail()
+
+    def position_now(frames: Frames, listed: FrameList) -> int:
+        """An opened log: the last frame listed at the timeline's time, -1 if none"""
+        if frames.live or view_time is None:
+            return -1
+        return listed.position(frames.start + frames.index_at(view_time) + 1) - 1
+
+    def show_detail() -> None:
+        frames: Frames | None = state["frames"]
+        i = None if frames is None or state["selected"] is None else state["selected"] - frames.start
+        if i is None or not 0 <= i < frames.n:
+            detail["text"] = "Tria una trama per veure'n els senyals" if dbc[0] else ""
+            return
+        fid, flags, dlc = int(frames.id[i]), int(frames.flags[i]), int(frames.dlc[i])
+        signals = decode(dbc[0], fid, flags, frames.data[i].tobytes()[:dlc])
+        head = f"{frames.t[i]:.3f} s · {id_text(fid, flags)} {name_of(fid, flags)}"
+        detail["text"] = head + ("" if not signals else ":   " + "   ".join(f"{s} = {v}" for s, v in signals))
+
+    def scroll_to(top: int) -> None:
+        """Puts the frame at this position of the list in the top row"""
+        listed: FrameList | None = state["list"]
+        if listed is None or not len(listed):
+            return
+        # Back at the bottom of a live list: follow the newest again
+        state["follow"] = listed.frames.live and not state["paused"] and top >= len(listed) - state["rows"]
+        state["first"] = listed.number(min(max(top, 0), len(listed) - 1))
+        draw_chrono()
+
+    def on_scrollbar(*args: str) -> None:
+        if args[0] == "moveto":
+            scroll_to(int(float(args[1]) * len(state["list"] or ())))
+        else:
+            step = state["rows"] if args[2] == "pages" else 1
+            scroll_to(state.get("top", 0) + int(args[1]) * step)
+
+    def on_wheel(event: tk.Event) -> str:
+        scroll_to(state.get("top", 0) - 3 * round(event.delta / 120))
+        return "break"
+
+    def frame_at(event: tk.Event) -> int | None:
+        """The frame under the mouse, counted from the start"""
+        item = chrono_tree.identify_row(event.y)
+        if state["list"] is None or not item or not chrono_tree.item(item, "values"):
+            return None
+        return state["list"].number(state["top"] + int(item))
+
+    def on_pick(event: tk.Event) -> None:
+        place_boxes()  # a column may have been dragged wider
+        number = frame_at(event)
+        if number is not None:
+            state["selected"] = number
+            draw_chrono()
+
+    def on_double(event: tk.Event) -> None:
+        """An opened log: the timeline, and so every page, goes to the frame"""
+        number, frames = frame_at(event), state["frames"]
+        if number is None or frames.live:
+            return
+        playback.seek(source.start + round(frames.t[number - frames.start] * 1000))
+        state["time"] = view_time  # the list stays where it is
+        draw_chrono()
+
+    # Per ID
+    def read_ids() -> None:
+        frames: Frames | None = state["frames"]
+        if frames is None:
+            now_shown.update(rows={}, streams={})
+            return
+        last = None if frames.live else (frames.index_at(view_time) if view_time is not None else frames.n - 1)
+        now = frames.now() if frames.live else (view_time or 0) / 1000
+        now_shown.update(rows={row.key: row for row in frames.per_id(last)}, last=last, now=now, streams={})
+
+    def streams_of(key: int) -> list[Stream]:
+        if key not in now_shown["streams"]:
+            now_shown["streams"][key] = state["frames"].streams(key, now_shown["last"], now_shown["now"])
+        return now_shown["streams"][key]
+
+    def line_of(key: int) -> Line:
+        row: IdRow = now_shown["rows"][key]
+        ms = lambda value: "" if value is None else f"{value:.{DECIMALS['cycle']}f}"
+        cells = {"id": id_text(row.id, row.flags), "name": name_of(row.id, row.flags), "dlc": dlc_text(row.id, row.flags, row.dlc),
+                 "cycle": ms(row.cycle_ms), "min": ms(row.min_ms), "max": ms(row.max_ms), "count": count_text(row.count)}
+        wrong = expected_length(dbc[0], row.id, row.flags, row.dlc) is not None
+        opens = dbc_message(dbc[0], row.id, row.flags) is not None
+        size = size_of(row.flags, row.dlc)
+        if not size:
+            return Line(cells, [], data_text(row.flags, row.dlc, row.data), wrong, opens)
+        newest = streams_of(key)[0]
+        return Line(cells, [(f"{row.data[i]:02X}", newest.lit(0xFF << 8 * i, now_shown["now"])) for i in range(size)],
+                    "", wrong, opens)
+
+    def signals_of(key: int) -> list[tuple[str, str, float | None]]:
+        row: IdRow = now_shown["rows"][key]
+        return decode_streams(dbc[0], row.id, row.flags, streams_of(key), now_shown["now"])
+
+    def draw_ids() -> None:
+        id_list.show([row.key for row in filters[0].rows(list(now_shown["rows"].values()))])
+
+    # Filters
+    def apply_filter(*_: object) -> None:
+        filters[0] = TraceFilter({column: var.get() for column, var in texts.items()}, name_of)
+        for column, box in boxes:
+            box.state(["invalid" if column in filters[0].wrong else "!invalid"])
+        frames: Frames | None = state["frames"]
+        state["list"] = FrameList(frames, filters[0]) if frames is not None else None
+        if frames is not None and not frames.live:
+            follow_timeline()
+        draw()
+        show_status(frames)
+
+    def clear_filters() -> None:
+        for var in texts.values():
+            var.set("")
+
+    def follow_timeline() -> None:
+        """An opened log: brings the timeline's frame to the middle"""
+        listed: FrameList = state["list"]
+        state["time"] = view_time
+        if len(listed):
+            top = position_now(listed.frames, listed) - state["rows"] // 2
+            state["first"] = listed.number(min(max(top, 0), len(listed) - 1))
+
+    # Markers
+    def add_mark() -> None:
+        frames: Frames | None = state["frames"]
+        if frames is None or source.marks is None or not traces_usable():
+            return
+        frames.collect()
+        zero = frames.record_zero if frames.recording else None
+        if not frames.live:
+            source.marks.add((view_time or 0) - source.start)
+        elif state["paused"]:
+            # What's frozen on screen; from before the recording, it has no place in its file
+            ms = state["paused_ms"]
+            source.marks.add(ms, in_file=zero is not None and ms >= round(zero * 1000))
+        else:
+            if zero is not None:
+                source.marks.set_zero(round(zero * 1000))
+            source.marks.add(frames.end_ms())
+        marks_changed()
+
+    def marks_changed() -> None:
+        show_marks()
+        playback.redraw()
+
+    def show_marks() -> None:
+        marks: Marks | None = source.marks if state["frames"] is not None else None
+        shown = [] if marks is None else [
+            (f"{format_time(mark.ms)}", mark.name + ("" if mark.file is not None else " (sessió)")) for mark in marks.items]
+        if shown == state["marks"]:
+            return
+        state["marks"] = shown
+        marks_tree.delete(*marks_tree.get_children())
+        for i, values in enumerate(shown):
+            marks_tree.insert("", "end", iid=str(i), values=values)
+        if shown:
+            marks_frame.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        else:
+            marks_frame.grid_forget()
+
+    def mark_at(event: tk.Event) -> Mark | None:
+        item = marks_tree.identify_row(event.y)
+        return source.marks.items[int(item)] if item and source.marks is not None else None
+
+    def go_to_mark(event: tk.Event) -> None:
+        mark, frames, listed = mark_at(event), state["frames"], state["list"]
+        if mark is None or frames is None:
+            return
+        if not frames.live:
+            playback.seek(source.start + mark.ms)
+            return
+        mode.set("chrono")
+        show_mode()
+        if frames.n and len(listed):
+            number = frames.start + max(0, frames.index_at(mark.ms))
+            state["selected"] = number
+            position = listed.position(number)
+            scroll_to(position - state["rows"] // 2)
+            state["follow"] = False
+
+    def rename_mark(event: tk.Event) -> None:
+        mark = mark_at(event)
+        name = mark and simpledialog.askstring("Marca", "Nom de la marca:", initialvalue=mark.name, parent=parent_frame)
+        if mark and name and name.strip():
+            source.marks.rename(mark, name.strip())
+            marks_changed()
+
+    def remove_mark(_: tk.Event) -> None:
+        chosen = marks_tree.selection()
+        if chosen and source.marks is not None:
+            source.marks.remove(source.marks.items[int(chosen[0])])
+            marks_changed()
+
+    def on_key(event: tk.Event) -> None:
+        """M: a marker, from any Visualitzar page, but not while typing or with Ctrl"""
+        kind = str(root.tk.call("winfo", "class", str(event.widget)))
+        typing = kind in ("TEntry", "Entry", "Text", "TSpinbox") or (
+            kind == "TCombobox" and str(event.widget.cget("state")) != "readonly")
+        if not typing and not int(event.state) & 0x4 and notebook.winfo_viewable():
+            add_mark()
+
+    def show_mode() -> None:
+        id_frame.grid_forget()
+        chrono_frame.grid_forget()
+        (id_frame if mode.get() == "id" else chrono_frame).grid(row=0, column=0, sticky="nsew")
+        draw()
+
+    def draw() -> None:
+        (draw_ids if mode.get() == "id" else draw_chrono)()
+
+    def load_dbc(path: str) -> None:
+        try:
+            dbc[0] = cantools.database.load_file(path)
+        except Exception as e:
+            dbc[0] = None
+            dbc_label.configure(text=f"No s'ha pogut carregar {os.path.basename(path)}: {e}", bootstyle="danger")
+            return
+        dbc_label.configure(text=os.path.basename(path), bootstyle="default")
+        # Names, signals and what each frame is compared with change
+        if state["frames"] is not None:
+            state["frames"].set_mux(mux_bits(dbc[0]))
+        now_shown["streams"].clear()
+        apply_filter()
+
+    def choose_dbc() -> None:
+        path = filedialog.askopenfilename(parent=parent_frame, filetypes=[("Base de dades CAN", "*.dbc")])
+        if not path:
+            return
+        load_dbc(path)
+        if dbc[0] is not None:
+            try:
+                write_json(settings_path(), {**read_settings(), "traces_dbc": path})
+            except OSError as e:
+                dbc_label.configure(text=f"{os.path.basename(path)} (no s'ha pogut desar per a la propera vegada: {e})")
+
+    def pause() -> None:
+        state["paused"] = not state["paused"]
+        if state["paused"]:
+            frames: Frames = state["frames"]
+            frames.collect()
+            read_ids()
+            state["paused_ms"] = frames.end_ms()
+            for key in now_shown["rows"]:
+                streams_of(key)  # kept, as frames go on arriving
+        pause_button["text"] = "Continua" if state["paused"] else "Pausa"
+        state["follow"] = not state["paused"]
+        draw()
+
+    def clear() -> None:
+        if state["frames"] is not None:
+            state["frames"].clear()
+            state["cleared"] = state["frames"].start
+        state["selected"] = None
+        read_ids()
+        draw()
+
+    def record() -> None:
+        frames: Frames | None = state["frames"]
+        if frames is None:
+            return
+        if frames.recording:
+            stop_recording()
+            return
+        path = filedialog.asksaveasfilename(parent=parent_frame, filetypes=RECORD_TYPES, defaultextension=".trc")
+        if not path:
+            return
+        try:
+            frames.start_recording(path)
+            source.marks.start_recording(path)
+            state["record_name"] = os.path.basename(path)
+        except Exception as e:
+            frames.record_error = f"No s'ha pogut gravar a {os.path.basename(path)}: {e}"
+
+    def show_status(frames: Frames | None) -> None:
+        live = frames is not None and frames.live
+        for button in (pause_button, clear_button, record_button):
+            button.configure(state="normal" if live else "disabled")
+        mark_button.configure(state="normal" if frames is not None else "disabled")
+        columns = ROW_COLUMNS if mode.get() == "id" else FRAME_COLUMNS
+        filtered = filters[0].active(columns)
+        unfilter_button.configure(state="normal" if any(var.get() for var in texts.values()) else "disabled")
+        recording = live and frames.recording
+        record_button["text"] = "■ Atura" if recording else "● Grava"
+        if frames is None:
+            status.configure(text="", bootstyle="default")
+            warning["text"] = ""
+            return
+        parts = [f"{count_text(frames.n)} trames"]
+        if filtered and mode.get() == "id":
+            parts = [f"{len(id_list.row_keys)} de {len(now_shown['rows'])} ID"]
+        elif filtered:
+            parts = [f"{count_text(len(state['list']))} de {parts[0]}"]
+        if live and frames.start > state["cleared"]:
+            parts[0] += f" (les {count_text(LIVE_LIMIT)} últimes)"
+        if recording:
+            parts.append(f"gravant {count_text(frames.recorded)} trames a {state.get('record_name', '')}")
+        elif live and frames.recorded:
+            parts.append(f"gravades {count_text(frames.recorded)} trames a {state.get('record_name', '')}")
+        errors = [error for error in (frames.record_error, source.marks and source.marks.error) if error]
+        status.configure(text=" · ".join(parts + errors), bootstyle="danger" if errors else "default")
+        wrong = sum(expected_length(dbc[0], row.id, row.flags, row.dlc) is not None for row in now_shown["rows"].values())
+        warning["text"] = "" if not wrong else (
+            "1 missatge no té la llargada del .dbc" if wrong == 1 else f"{wrong} missatges no tenen la llargada del .dbc")
+
+    def refresh() -> None:
+        usable = traces_usable()
+        frames = source.frames if usable else None
+        if frames is not None:
+            frames.collect()  # always, so a hidden tab doesn't pile them up
+        if not usable and notebook.select() == str(parent_frame):
+            notebook.select(0)
+        notebook.tab(parent_frame, state="normal" if usable else "disabled")
+        if frames is not None and frames.recording and frames.record_zero is not None:
+            source.marks.set_zero(round(frames.record_zero * 1000))
+        elif frames is not None and frames.live and source.marks.file is not None:
+            stop_recording()  # it couldn't go on, e.g. the disk is full
+        if frames is not state["frames"]:
+            # A new connection or file: times restart at zero
+            state.update(frames=frames, first=0, selected=None, cleared=0, follow=frames is not None and frames.live,
+                         paused=False, time=object())
+            pause_button["text"] = "Pausa"
+            if frames is not None:
+                frames.set_mux(mux_bits(dbc[0]))
+            read_ids()
+            apply_filter()
+            playback.redraw()
+        show_marks()
+        if not visible():
+            return
+        if not state["paused"]:
+            read_ids()
+            if frames is not None and not frames.live and view_time != state["time"]:
+                follow_timeline()
+            draw()
+        show_status(frames)
+
+    root = parent_frame.winfo_toplevel()
+    for var in texts.values():
+        var.trace_add("write", apply_filter)
+    unfilter_button.configure(command=clear_filters)
+    mark_button.configure(command=add_mark)
+    marks_tree.bind("<ButtonRelease-1>", go_to_mark)
+    marks_tree.bind("<Double-Button-1>", rename_mark)
+    marks_tree.bind("<Delete>", remove_mark)
+    for key in ("m", "M"):
+        root.bind(f"<KeyPress-{key}>", on_key, add="+")
+    dbc_button.configure(command=choose_dbc)
+    pause_button.configure(command=pause)
+    clear_button.configure(command=clear)
+    record_button.configure(command=record)
+    chrono_bar.configure(command=on_scrollbar)
+    chrono_tree.bind("<Configure>", fit_rows)
+    chrono_tree.bind("<MouseWheel>", on_wheel)
+    chrono_tree.bind("<ButtonRelease-1>", on_pick)
+    chrono_tree.bind("<Double-Button-1>", on_double)
+    theme_listeners.append(style_trees)
+    style_trees()
+    saved = read_settings().get("traces_dbc")
+    if isinstance(saved, str) and os.path.exists(saved):
+        load_dbc(saved)
+    show_mode()
+    refresh()
+    return refresh
 
 
 def build_temperatures(parent_frame, signals):
@@ -2528,7 +3177,7 @@ def create_app():
 
     # Estructura de navegació
     mainmenu = {
-        "Visualitzar": ("Traffic light", "Gràfics", "BMS", "SDC", "Dinàmica","Temperatures"),
+        "Visualitzar": ("Traffic light", "Gràfics", "BMS", "SDC", "Dinàmica", "Temperatures", "Traces"),
         "Configuració": ("Font de dades", "Aparença", "Editar fitxers"),
     }
 
@@ -2567,12 +3216,15 @@ def create_app():
                 build_appearance(sub_frame)
             if sub_title == "Temperatures":
                 build_temperatures(sub_frame, dict_signals)
+            if sub_title == "Traces":
+                refresh_traces = build_traces(sub_frame)
 
     def refresh_pages() -> None:
         refresh_bottom_bar()
         refresh_trafficlight()
         refresh_grafics()
         refresh_sdc()
+        refresh_traces()
 
     def show_source() -> None:
         source_label["text"] = source.label()

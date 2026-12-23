@@ -6,6 +6,7 @@ import queue
 import sqlite3
 import threading
 from .schema import TIMESTAMP_COLUMN, get_all, quote_ident
+from .traces import Frames
 from .utils import unwrap
 from can.typechecking import AutoDetectedConfig, Channel
 from cantools.database.can import Database, Message
@@ -73,18 +74,20 @@ def read_file(path: str, conn: sqlite3.Connection | None = None) -> Loaded:
 ## Read a log recorded by another tool (CANalyzer .blf/.asc, PCAN-View .trc,
 ## candump .log, ...) into `conn` (by default the database in use), with its
 ## timestamps in ms since the first frame
-def read_log(path: str, conn: sqlite3.Connection | None = None) -> Loaded:
+def read_log(path: str, conn: sqlite3.Connection | None = None, raw: Frames | None = None) -> Loaded:
     _, can, current = unwrap(get_all())
     conn = conn or current
     frames = skipped = 0
     first: float | None = None
     with python_can.LogReader(path) as reader, conn:
         for msg in reader:
+            if first is None:
+                first = msg.timestamp
+            if raw is not None:
+                raw.add(msg, msg.timestamp - first)
             # CAN FD frames don't fit in a packet
             if msg.is_error_frame or msg.is_remote_frame or len(msg.data) > 8:
                 continue
-            if first is None:
-                first = msg.timestamp
             packet = (
                 msg.arbitration_id,
                 _to_ms(msg.timestamp - first),
@@ -94,14 +97,17 @@ def read_log(path: str, conn: sqlite3.Connection | None = None) -> Loaded:
                 frames += 1
             else:
                 skipped += 1
+    if raw is not None:
+        raw.collect()
     return Loaded(frames, skipped, [], None)
 
 
-## Read a recording, picking the reader from its extension
-def read_recording(path: str, conn: sqlite3.Connection | None = None) -> Loaded:
+## Read a recording, picking the reader from its extension; a CAN log's raw
+## frames also go to `raw`, for the Traces tab
+def read_recording(path: str, conn: sqlite3.Connection | None = None, raw: Frames | None = None) -> Loaded:
     if os.path.splitext(path)[1].lower() == ".cpf":
         return read_file(path, conn)
-    return read_log(path, conn)
+    return read_log(path, conn, raw)
 
 
 ## Store a packet, returning whether it was: not for unknown messages, or for
@@ -326,9 +332,14 @@ class CanBusReceiver(_Receiver):
         self._first: float | None = None  # receiving thread
         # Why receiving stopped, kept apart from last_error, which flush() also sets
         self.bus_error: Exception | None = None
+        # Every frame as it arrives, with its time (s) on the stored ones' zero;
+        # called on the receiving thread, e.g. to keep it for the Traces tab
+        self.on_frame: Callable[[python_can.Message, float], None] | None = None
         # Every frame seen on the bus, and its bits without stuffing, for the bus load
         self.frames_seen = 0
         self.bits_seen = 0
+        self.errors_seen = 0  # error frames
+        self.ids_seen: set[tuple[int, bool]] = set()  # id, and whether it's extended
 
     @property
     def running(self) -> bool:
@@ -381,17 +392,22 @@ class CanBusReceiver(_Receiver):
 
     ## Called on the receiving thread for every frame
     def _receive(self, msg: python_can.Message) -> None:
+        if self._first is None:
+            self._first = msg.timestamp
+        if self.on_frame is not None:
+            self.on_frame(msg, msg.timestamp - self._first)
         if not msg.is_error_frame:
             self.frames_seen += 1
             self.bits_seen += (67 if msg.is_extended_id else 47) + 8 * len(msg.data)
+            self.ids_seen.add((msg.arbitration_id, msg.is_extended_id))
+        else:
+            self.errors_seen += 1
         if msg.is_error_frame or msg.is_remote_frame:
             return
         if len(msg.data) > 8:
             # CAN FD frames don't fit in a packet
             self._malformed += 1
             return
-        if self._first is None:
-            self._first = msg.timestamp
         self._queue.put(
             (msg.arbitration_id, _to_ms(msg.timestamp - self._first), bytes(msg.data))
         )
