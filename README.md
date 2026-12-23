@@ -44,6 +44,16 @@ opened with `just plot`, which also opens CANalyzer (`.blf`, `.asc`), PCAN-View
 3. The kernel driver is built in; bring the interface up first with
    `sudo ip link set can0 up type can bitrate 500000`.
 
+# OK, warning and error values
+
+Configuració > Editar fitxers sets which values of each signal are OK, a warning
+or an error in each phase (INIT, PRE, TS, R2D). They colour Traffic light and the
+gauges in Gràfics. Signals with a few values have a row for each one; the others,
+conditions such as `> 60 i < 300`, which together must cover every value.
+
+They are saved in the signals JSON in use, so commit it to share them. In the
+packaged app they stay in that copy. `python -m tools.dbc_to_json` keeps them.
+
 # Building the .exe
 
 After `just venv`, run `just build` (or `./tasks.sh build`, `.\tasks.ps1 build`).

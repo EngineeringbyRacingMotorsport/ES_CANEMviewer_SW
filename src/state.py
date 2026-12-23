@@ -1,4 +1,5 @@
-from .schema import TIMESTAMP_COLUMN, Identifier, LimitSet, get_all
+from .rules import state_of
+from .schema import TIMESTAMP_COLUMN, Identifier, Signal, StateName, get_all
 from .utils import quote_ident, unwrap
 from collections.abc import Iterable
 from enum import Enum
@@ -10,6 +11,9 @@ class State(Enum):
     CRITICAL = 2
 
 
+STATES = {"ok": State.OK, "warning": State.WARNING, "error": State.CRITICAL}  # as named in the signals file
+
+
 class Phase(Enum):
     I = 0
     P = 1
@@ -19,6 +23,12 @@ class Phase(Enum):
 
 PHASE_MESSAGE = "FrontECU_M2"
 PHASE_SIGNAL = "FpDIGphase"
+
+
+## The signal's conditions and their states in the phase, None if it has none
+def limits_in(signal: Signal, phase: Phase) -> dict[str, StateName] | None:
+    limits = signal.Viewer.Limits
+    return getattr(limits, phase.name.lower()) if limits is not None else None
 
 
 ## Phase sent by the FrontECU, the latest one or the one at the given time.
@@ -63,10 +73,10 @@ def get_latest_state(
     schema, _, conn = unwrap(get_all())
 
     keys = list[Identifier]()
-    limits = list[LimitSet | None]()
+    limits = list[dict[str, StateName] | None]()
     for k, s in schema.Messages[message].Signals.items():
         keys.append(k)
-        limits.append(getattr(s.Viewer.Limits, phase.name.lower()))
+        limits.append(limits_in(s, phase))
 
     # Each signal is looked up on its own, since multiplexed signals are only
     # present in some of the rows
@@ -114,8 +124,7 @@ def get_state_at(
             continue
         value = row[0]
 
-        limit = getattr(signal.Viewer.Limits, phase.name.lower())
-        res[key] = (value, _state_of(value, limit))
+        res[key] = (value, _state_of(value, limits_in(signal, phase)))
     return res
 
 
@@ -212,15 +221,9 @@ def _latest_first(signals: Iterable[str]) -> str:
     return f"{ts} DESC" if rowid is None else f"{ts} DESC, {rowid} DESC"
 
 
-def _state_of(value: int | float, limit: LimitSet | None) -> State:
-    if limit is None:
+def _state_of(value: int | float, limits: dict[str, StateName] | None) -> State:
+    if limits is None:
         return State.OK
-    if (limit.CriticalLow is not None and value < limit.CriticalLow) or (
-        limit.CriticalHigh is not None and value > limit.CriticalHigh
-    ):
-        return State.CRITICAL
-    if (limit.WarningLow is not None and value < limit.WarningLow) or (
-        limit.WarningHigh is not None and value > limit.WarningHigh
-    ):
-        return State.WARNING
-    return State.OK
+    # Every value the signal can take has a state (checked on load). One it can't
+    # take, from a recording made with another signals file, is an error.
+    return STATES[state_of(value, limits) or "error"]

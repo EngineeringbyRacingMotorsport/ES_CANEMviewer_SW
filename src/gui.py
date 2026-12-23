@@ -1,4 +1,5 @@
 import ast
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 import math
@@ -36,6 +37,7 @@ from .traces import (
 )
 from .can import DRIVERS, CanBusReceiver, Loaded, detect_channels, read_recording, supported_interfaces
 from .schema import (
+    ModeLimits,
     Schema,
     Signal,
     get_all,
@@ -43,11 +45,13 @@ from .schema import (
     load_database,
     new_connection,
     quote_ident,
+    save_limits,
     set_connection,
 )
 from .state import (
     PHASE_MESSAGE,
     PHASE_SIGNAL,
+    STATES,
     Phase,
     State,
     get_last_samples,
@@ -58,6 +62,7 @@ from .state import (
     get_phase,
     get_phase_changes,
     get_samples_between,
+    limits_in,
 )
 from .cursor import Entry, GraphCursor
 from .dashboard import (
@@ -67,6 +72,7 @@ from .dashboard import (
 from .dashboard import default_path as dashboards_path
 from .derived import Derived, DerivedStore, default_path
 from .formula import CONSTANTS, FUNCTIONS, Formula, FormulaError, is_discrete, read_window
+from .rules import OVERLAP, number_text, parse, problems, saved_text, shown_text, stretches
 from .sdc import reordered, resolve_order
 from .userfile import app_data_dir, read_json, write_json
 from .utils import read_text_file, unwrap
@@ -898,7 +904,10 @@ class ValueTile(TileView):
     def paint(self, force: bool = False) -> None:
         c = self.canvas
         w, h = c.winfo_width(), c.winfo_height()
-        state = (self.kind, self.value, self.label, self.error, w, h, tuple(sorted(self.options.items())))
+        # A gauge's zones, which change with the phase and when the rules are edited
+        self.limits = (limits_in(self.signal, get_phase(view_time) or Phase.I)
+                       if self.signal is not None and self.kind == "Rellotge" else None)
+        state = (self.kind, self.value, self.label, self.error, w, h, tuple(sorted(self.options.items())), self.limits)
         if (state == self.shown and not force) or w < 20 or h < 20:
             return
         self.shown = state
@@ -924,17 +933,11 @@ class ValueTile(TileView):
         box = (cx - r, cy - r, cx + r, cy + r)
         c.create_arc(*box, start=-45, extent=270, style="arc", width=10, outline=self.ink["faint"])
         # Warning and critical zones from the signal's limits in the shown phase
-        if self.signal is not None:
-            limits = getattr(self.signal.Viewer.Limits, (get_phase(view_time) or Phase.I).name.lower())
-            if limits is not None:
-                critical_low = limits.CriticalLow if limits.CriticalLow is not None else low
-                critical_high = limits.CriticalHigh if limits.CriticalHigh is not None else high
-                for a, b, state in ((low, limits.CriticalLow, State.CRITICAL), (critical_low, limits.WarningLow, State.WARNING),
-                                    (limits.WarningHigh, critical_high, State.WARNING), (limits.CriticalHigh, high, State.CRITICAL)):
-                    if a is None or b is None or b <= a:
-                        continue
-                    fa, fb = ((min(max(v, low), high) - low) / (high - low) for v in (a, b))
-                    c.create_arc(*box, start=225 - 270 * fb, extent=270 * (fb - fa), style="arc", width=10, outline=STATE_COLOURS[state])
+        for a, b, state in stretches(self.limits, low, high) if self.limits is not None else []:
+            if a == b or state in (None, "ok"):
+                continue
+            fa, fb = ((v - low) / (high - low) for v in (a, b))
+            c.create_arc(*box, start=225 - 270 * fb, extent=270 * (fb - fa), style="arc", width=10, outline=STATE_COLOURS[STATES[state]])
         for i in range(6):
             angle = math.radians(225 - 270 * i / 5)
             c.create_line(cx + (r - 14) * math.cos(angle), cy - (r - 14) * math.sin(angle),
@@ -1311,6 +1314,32 @@ EMPTY_CELL_COLOUR = "#B8B8B8"  # dashed border of empty cells while editing
 TILE_GAP = 3  # px between tiles
 # Checks run before the app closes; one returning False keeps it open
 closing_checks: list[Callable[[], bool]] = []
+
+
+def search_entry(parent: tk.Misc) -> tk.StringVar:
+    """The box to search for a signal, packed at the top of `parent`"""
+    search = tk.StringVar()
+    searching = ttk.Frame(parent)
+    searching.pack(fill="x", pady=(0, 5))
+    ttk.Label(searching, text="🔍").pack(side="left", padx=(0, 4))
+    search_box = ttk.Entry(searching, textvariable=search)
+    search_box.pack(side="left", fill="x", expand=True)
+    # What the box is for, in grey while it's empty and not being typed in
+    search_hint = ttk.Label(search_box, text="Cerca un senyal…", foreground="#9A9A9A", cursor="xterm")
+    search_hint.bind("<Button-1>", lambda _: search_box.focus_set())
+
+    def show_search_hint(*_: object) -> None:
+        # Tk's own focus query: focus_get() fails while a dropdown list is open
+        if search.get() or search_box.tk.call("focus") == str(search_box):
+            search_hint.place_forget()
+        else:
+            search_hint.place(x=6, rely=0.5, anchor="w")
+
+    for sequence in ("<FocusIn>", "<FocusOut>"):
+        search_box.bind(sequence, show_search_hint, add="+")
+    search.trace_add("write", show_search_hint)
+    show_search_hint()
+    return search
 
 
 def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callable[[], None]:
@@ -1803,27 +1832,7 @@ def build_grafics(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Cal
     # Signal tree: node -> message -> signal, filtered by the search box
     found = ttk.Labelframe(left, text="Senyals", padding=6)
     found.pack(fill="both", expand=True)
-    search = tk.StringVar()
-    searching = ttk.Frame(found)
-    searching.pack(fill="x", pady=(0, 5))
-    ttk.Label(searching, text="🔍").pack(side="left", padx=(0, 4))
-    search_box = ttk.Entry(searching, textvariable=search)
-    search_box.pack(side="left", fill="x", expand=True)
-    # What the box is for, in grey while it's empty and not being typed in
-    search_hint = ttk.Label(search_box, text="Cerca un senyal…", foreground="#9A9A9A", cursor="xterm")
-    search_hint.bind("<Button-1>", lambda _: search_box.focus_set())
-
-    def show_search_hint(*_: object) -> None:
-        # Tk's own focus query: focus_get() fails while a dropdown list is open
-        if search.get() or search_box.tk.call("focus") == str(search_box):
-            search_hint.place_forget()
-        else:
-            search_hint.place(x=6, rely=0.5, anchor="w")
-
-    for sequence in ("<FocusIn>", "<FocusOut>"):
-        search_box.bind(sequence, show_search_hint, add="+")
-    search.trace_add("write", show_search_hint)
-    show_search_hint()
+    search = search_entry(found)
     tree_frame = ttk.Frame(found)
     tree_frame.pack(fill="both", expand=True)
     tree = ttk.Treeview(tree_frame, columns=("unit",), selectmode="browse")
@@ -3183,6 +3192,421 @@ def build_appearance(parent_frame) -> None:
     note.pack(anchor="w", pady=(6, 0))
 
 
+STATE_NAMES = {"ok": "OK", "warning": "Avís", "error": "Error"}
+RULE_BUTTONS = ("=", "≠", "<", "≤", ">", "≥", "i", "o", "(", ")")
+RULE_MARKS = {"wrong": "⚠", "edited": "✎", "set": "✓", "none": "—"}
+MAX_VALUE_ROWS = 32  # signals with names for more values than these get conditions instead
+SignalKey = tuple[str, str]  # message, signal
+
+
+@dataclass
+class RuleRow:
+    """A row of the rules table: a condition and its state in each phase"""
+
+    text: str
+    states: list[str]  # in the order of Phase
+
+
+def has_value_rows(signal: Signal) -> bool:
+    """Whether its table has a row per value, instead of conditions to write"""
+    if signal.Length > 1 and not (signal.Choices and 1 << signal.Length <= MAX_VALUE_ROWS):
+        return False
+    # One edited by hand may have other conditions
+    return signal.Viewer.Limits is None or [saved_text(text) for text in signal.Viewer.Limits.i] == value_conditions(signal)
+
+
+def value_conditions(signal: Signal) -> list[str]:
+    domain = signal.domain()
+    return [f"= {number_text(domain.value(raw))}" for raw in range(domain.raw_min, domain.raw_max + 1)]
+
+
+def rows_of(signal: Signal) -> list[RuleRow]:
+    limits = signal.Viewer.Limits
+    if limits is None:
+        return [RuleRow(shown_text(text), ["ok"] * len(Phase)) for text in value_conditions(signal)] if has_value_rows(signal) else []
+    return [RuleRow(shown_text(text), [getattr(limits, phase.name.lower())[text] for phase in Phase]) for text in limits.i]
+
+
+def limits_of(rows: list[RuleRow]) -> ModeLimits | None:
+    """Raises RuleError if a condition can't be read"""
+    if not rows:
+        return None
+    return ModeLimits.model_validate(
+        {phase.name.lower(): {saved_text(row.text): row.states[i] for row in rows} for i, phase in enumerate(Phase)})
+
+
+def build_rules(parent_frame, signals: dict[str, dict[str, list[str]]], path: str) -> None:
+    """Editar fitxers: the state of each signal's values in each phase, kept in the
+    signals file. Nothing is written until Desa, which saves every signal edited."""
+    schema = unwrap(get_schema())
+    edited: dict[SignalKey, list[RuleRow]] = {}  # the signals changed and not saved
+    wrong: set[SignalKey] = set()  # those edited that can't be saved
+    shown: list[SignalKey] = []  # the signal in the table, if any
+    refreshers: list[Callable[[], None]] = []  # update the open table after a change
+
+    def signal_of(key: SignalKey) -> Signal:
+        return schema.Messages[key[0]].Signals[key[1]]
+
+    def rows_for(key: SignalKey) -> list[RuleRow]:
+        return edited[key] if key in edited else rows_of(signal_of(key))
+
+    top = ttk.Frame(parent_frame, padding=(10, 8))
+    top.pack(fill="x")
+    ttk.Label(top, text=path, font=("TkDefaultFont", 10, "bold")).pack(side="left")
+    status = ttk.Label(top)
+    status.pack(side="left", padx=12)
+    save_button = ttk.Button(top, text="Desa", bootstyle="primary", cursor="hand2", command=lambda: save())
+    save_button.pack(side="right")
+    discard_button = ttk.Button(top, text="Descarta", bootstyle="secondary-outline", cursor="hand2", command=lambda: discard())
+    discard_button.pack(side="right", padx=6)
+
+    # Signals, with how each one's rules are
+    left = ttk.Frame(parent_frame, padding=(10, 0, 0, 10))
+    left.pack(side="left", fill="y")
+    search = search_entry(left)
+    ttk.Label(left, text="✓ amb regles   — sense   ✎ canviat   ⚠ per corregir", bootstyle="secondary",
+              font=("TkDefaultFont", 8)).pack(side="bottom", anchor="w", pady=(4, 0))
+    tree = ttk.Treeview(left, columns=("rules",), selectmode="browse")
+    tree.heading("#0", text="Senyal", anchor="w")
+    tree.heading("rules", text="Regles", anchor="center")
+    tree.column("#0", width=px(230))
+    tree.column("rules", width=px(60), anchor="center", stretch=False)
+    tree_scroll = ttk.Scrollbar(left, orient="vertical", command=tree.yview)
+    tree.configure(yscrollcommand=tree_scroll.set)
+    tree.pack(side="left", fill="y", expand=True)
+    tree_scroll.pack(side="left", fill="y")
+    keys: dict[str, SignalKey] = {}  # tree row -> signal
+
+    right = ttk.Frame(parent_frame, padding=(10, 0, 10, 10))
+    right.pack(side="left", fill="both", expand=True)
+
+    def mark(key: SignalKey) -> str:
+        if key in wrong:
+            return RULE_MARKS["wrong"]
+        if key in edited:
+            return RULE_MARKS["edited"]
+        return RULE_MARKS["set" if signal_of(key).Viewer.Limits is not None else "none"]
+
+    def populate(*_: object) -> None:
+        tree.delete(*tree.get_children())
+        keys.clear()
+        query = search.get().strip().lower()
+        for node, messages in signals.items():
+            node_id = None
+            for message, names in messages.items():
+                matching = [n for n in names if query in n.lower() or query in message.lower() or query in node.lower()]
+                if not matching:
+                    continue
+                if node_id is None:
+                    node_id = tree.insert("", "end", text=node, open=bool(query))
+                message_id = tree.insert(node_id, "end", text=message, open=bool(query))
+                for name in matching:
+                    keys[tree.insert(message_id, "end", text=name, values=(mark((message, name)),))] = (message, name)
+
+    def show_status(error: str = "") -> None:
+        if error:
+            status.configure(text=error, bootstyle="danger")
+        elif wrong:
+            names = ", ".join(sorted(name for _, name in wrong))
+            status.configure(text=f"Per corregir abans de desar: {short(names)}", bootstyle="danger")
+        elif edited:
+            status.configure(text=f"{len(edited)} {'senyal canviat' if len(edited) == 1 else 'senyals canviats'}, sense desar", bootstyle="default")
+        else:
+            status.configure(text="", bootstyle="default")
+        save_button.configure(state="normal" if edited and not wrong else "disabled")
+        discard_button.configure(state="normal" if edited else "disabled")
+        for item, key in keys.items():
+            if tree.set(item, "rules") != mark(key):
+                tree.set(item, "rules", mark(key))
+
+    def store(key: SignalKey, rows: list[RuleRow]) -> None:
+        """Keeps the rows as an edit, unless they're the same as in the file"""
+        signal = signal_of(key)
+        found, missing = problems([row.text for row in rows], signal.domain())
+        bad = bool(missing) or any(found)
+        wrong.discard(key)
+        if bad:
+            wrong.add(key)
+        saved = rows_of(signal)
+        same = not bad and limits_of(rows) == limits_of(saved)
+        if same:
+            edited.pop(key, None)
+        else:
+            edited[key] = rows
+        show_status()
+
+    def show(key: SignalKey) -> None:
+        for child in right.winfo_children():
+            child.destroy()
+        refreshers.clear()
+        shown[:] = [key]
+        build_table(key, rows_for(key))
+
+    def build_table(key: SignalKey, rows: list[RuleRow]) -> None:
+        signal = signal_of(key)
+        by_value = has_value_rows(signal)
+        domain = signal.domain()
+
+        head = ttk.Frame(right)
+        head.pack(fill="x", pady=(0, 6))
+        # The whole table to another signal with the same kind of table
+        alike = {f"{name} · {message}": (message, name)
+                 for messages_of in signals.values() for message, names in messages_of.items() for name in names
+                 if (message, name) != key and has_value_rows(signal_of((message, name))) == by_value
+                 and (not by_value or value_conditions(signal_of((message, name))) == value_conditions(signal))}
+
+        def copy_table() -> None:
+            store(alike[target.get()], [RuleRow(row.text, list(row.states)) for row in rows])
+            copy_button.configure(text="✓ Copiat")
+
+        def can_copy(*_: object) -> None:
+            copy_button.configure(text="Copia", state="normal" if target.get() else "disabled")
+
+        copy_button = ttk.Button(head, text="Copia", width=9, bootstyle="secondary-outline", cursor="hand2", state="disabled", command=copy_table)
+        copy_button.pack(side="right")
+        target = ttk.Combobox(head, state="readonly", width=30, values=sorted(alike, key=str.lower))
+        target.pack(side="right", padx=6)
+        target.bind("<<ComboboxSelected>>", can_copy)
+        refreshers.append(can_copy)  # changed since it was copied
+        ttk.Label(head, text="Copia a:").pack(side="right")
+        ttk.Label(head, text=key[1], font=("TkDefaultFont", 12, "bold")).pack(side="left")
+        ends = sorted((domain.value(domain.raw_min), domain.value(domain.raw_max)))
+        about = [key[0], f"de {number_text(ends[0])} a {number_text(ends[1])} {signal.Unit}".strip()]
+        ttk.Label(head, text=" · ".join(about), bootstyle="secondary").pack(side="left", padx=8)
+
+        if not by_value:
+            bar = ttk.Frame(right)
+            bar.pack(fill="x", pady=(0, 6))
+            for text in RULE_BUTTONS:
+                ttk.Button(bar, text=text, width=3, bootstyle="secondary-outline", cursor="hand2", takefocus=False,
+                           command=lambda text=text: insert(text)).pack(side="left", padx=(0, 4))
+            under = ttk.Frame(right)  # before the table, so a long one never pushes it out
+            under.pack(side="bottom", fill="x", pady=(6, 0))
+            ttk.Button(under, text="+ Afegeix un valor", bootstyle="primary-outline", cursor="hand2",
+                       command=lambda: add()).pack(side="left")
+            missing_label = ttk.Label(under, bootstyle="danger", wraplength=px(600), justify="left")
+            missing_label.pack(side="left", padx=10)
+        scroll = scrolled(right)
+        scroll.pack(fill="both", expand=True)
+        table = ttk.Frame(scroll)
+        table.pack(fill="x")
+        table.columnconfigure(0, weight=3, minsize=px(230))
+        for column in range(1, len(Phase) + 1):
+            table.columnconfigure(column, weight=2, minsize=px(120), uniform="phase")
+        ttk.Label(table, text="Valor", font=BAR_FONT).grid(row=0, column=0, sticky="nw", padx=3)
+        lines: list[tk.Canvas] = []
+        for i, phase in enumerate(Phase):
+            title = ttk.Frame(table)
+            title.grid(row=0, column=i + 1, sticky="ew", padx=3, pady=(0, 6))
+            ttk.Label(title, text=PHASE_NAMES[phase], font=BAR_FONT).pack(anchor="w")
+            if not by_value:
+                line = tk.Canvas(title, width=40, height=px(50), highlightthickness=0, background=ttk.Style().colors.bg)
+                line.pack(fill="x")
+                line.bind("<Configure>", lambda _: draw_lines())
+                lines.append(line)
+
+        entries: list[ttk.Entry] = []
+        messages: list[ttk.Label] = []
+        last: list[ttk.Entry] = []  # the box being written in, where the buttons insert
+
+        def changed() -> None:
+            store(key, rows)
+            for refresh in refreshers:
+                refresh()
+
+        def state_button(row: RuleRow, i: int, grid_row: int) -> None:
+            """A cell: its state, chosen from a menu"""
+            button = tk.Menubutton(table, relief="flat", borderwidth=0, cursor="hand2", takefocus=True, padx=8, pady=5, anchor="w")
+            menu = tk.Menu(button, tearoff=0)
+
+            def choose(state: str) -> None:
+                row.states[i] = state
+                paint()
+                changed()
+
+            def paint() -> None:
+                colour = STATE_COLOURS[STATES[row.states[i]]]
+                button.configure(text=f"{STATE_NAMES[row.states[i]]}  ▾", background=colour, foreground="black",
+                                 activebackground=colour, activeforeground="black", highlightthickness=1,
+                                 highlightbackground=ttk.Style().colors.bg, highlightcolor=ink()["fg"])
+
+            for state, name in STATE_NAMES.items():
+                menu.add_command(label=name, command=lambda state=state: choose(state))
+            button.configure(menu=menu)
+            paint()
+            button.grid(row=grid_row, column=i + 1, sticky="new", padx=3, pady=2)
+
+        def add_row(number: int, row: RuleRow) -> None:
+            cell = ttk.Frame(table)
+            cell.grid(row=number + 1, column=0, sticky="ew", padx=3, pady=2)
+            if by_value:
+                value = parse(row.text).numbers[0]
+                name = signal.choice_labels().get(value)
+                ttk.Label(cell, text=f"{number_text(value)} · {name}" if name else number_text(value)).pack(anchor="w", pady=4)
+            else:
+                line = ttk.Frame(cell)
+                line.pack(fill="x")
+                text = tk.StringVar(value=row.text)
+                entry = ttk.Entry(line, textvariable=text)
+                ttk.Button(line, text="×", width=2, bootstyle="secondary-outline", cursor="hand2",
+                           command=lambda: remove(row)).pack(side="right", padx=(3, 0))
+                entry.pack(side="left", fill="x", expand=True)
+
+                def write(*_: object) -> None:
+                    row.text = text.get()
+                    changed()
+
+                text.trace_add("write", write)
+                entry.bind("<FocusIn>", lambda _: last.__setitem__(slice(None), [entry]), add="+")
+                message = ttk.Label(cell, bootstyle="danger", wraplength=px(300), justify="left")
+                entries.append(entry)
+                messages.append(message)
+            for i in range(len(Phase)):
+                state_button(row, i, number + 1)
+
+        for number, row in enumerate(rows):
+            add_row(number, row)
+
+        def check() -> None:
+            """What is wrong, under each condition, and the values without a state"""
+            found, missing = problems([row.text for row in rows], domain)
+            for message, why in zip(messages, found):
+                if why:
+                    message.configure(text=why)
+                    message.pack(anchor="w")
+                else:
+                    message.pack_forget()
+            missing_label["text"] = f"Falten valors: {';  '.join(map(shown_text, missing))}" if missing else ""
+
+        def draw_lines() -> None:
+            """The state of the values around the conditions' numbers, on the same
+            scale in every phase"""
+            found, _ = problems([row.text for row in rows], domain)
+            good = [row for row, why in zip(rows, found) if not why or why.startswith(OVERLAP)]
+            numbers = sorted({n for row in good for n in parse(row.text).numbers})
+            for i, line in enumerate(lines):
+                c = ink()
+                line.delete("all")
+                line.configure(background=c["bg"])
+                width, height = line.winfo_width(), px(16)
+                line.create_rectangle(0, 2, width - 1, 2 + height, fill=c["off"], outline=c["muted"])
+                if not numbers:
+                    continue
+                margin = ((numbers[-1] - numbers[0]) or abs(numbers[0]) or 1) * 0.25
+                low, high = numbers[0] - margin, numbers[-1] + margin
+
+                def x(value: float) -> float:
+                    return (value - low) / (high - low) * width
+
+                # The first of two equal conditions counts, as when it's loaded
+                limits: dict[str, str] = {}
+                for row in good:
+                    limits.setdefault(row.text, row.states[i])
+                for a, b, state in stretches(limits, low, high):
+                    if state is not None:
+                        thin = 2 if a == b else 0  # a single value: a mark that can be seen
+                        line.create_rectangle(x(a) - thin, 2, x(b) + thin, 2 + height, fill=STATE_COLOURS[STATES[state]], outline="")
+                line.create_rectangle(0, 2, width - 1, 2 + height, outline=c["muted"])
+                # The numbers on two levels, leaving out those that don't fit
+                ends = [-1.0, -1.0]
+                for number in numbers:
+                    text = line.create_text(x(number), 0, text=number_text(number), anchor="n", fill=c["fg"], font=("TkDefaultFont", 8))
+                    x0, _, x1, tall = line.bbox(text)
+                    shift = max(0, -x0) - max(0, x1 - width)
+                    level = next((n for n, end in enumerate(ends) if x0 + shift > end + 2), None)
+                    if level is None:
+                        line.delete(text)
+                        continue
+                    ends[level] = x1 + shift
+                    line.move(text, shift, 4 + height + level * tall)
+
+        def insert(text: str) -> None:
+            if not last or not last[0].winfo_exists():
+                if not entries:
+                    return
+                last[:] = [entries[-1]]
+            entry = last[0]
+            if entry.selection_present():
+                entry.delete("sel.first", "sel.last")
+            before = entry.get()[:entry.index("insert")]
+            space = " " if before and before[-1] not in " (" and text != ")" else ""
+            entry.insert("insert", space + text + ("" if text in "()" else " "))
+            entry.focus_set()
+
+        def remove(row: RuleRow) -> None:
+            rows[:] = [other for other in rows if other is not row]
+            store(key, rows)
+            show_again()
+
+        def add() -> None:
+            _, missing = problems([row.text for row in rows], domain)
+            rows.append(RuleRow(shown_text(missing[0]) if missing else "", ["ok"] * len(Phase)))
+            store(key, rows)
+            show_again()
+
+        def show_again() -> None:
+            for child in right.winfo_children():
+                child.destroy()
+            refreshers.clear()
+            build_table(key, rows)
+
+        if not by_value:
+            refreshers.extend([check, draw_lines])
+            check()
+            if rows and not rows[-1].text:
+                entries[-1].focus_set()
+
+    def save() -> bool:
+        """Whether it could be saved"""
+        new = {key: limits_of(rows) for key, rows in edited.items()}
+        try:
+            save_limits(path, new)
+        except (OSError, ValueError) as err:
+            show_status(f"No s'ha pogut desar: {err}")
+            return False
+        for key, limits in new.items():
+            signal_of(key).Viewer.Limits = limits  # used by every page from its next refresh
+        edited.clear()
+        show_status()
+        return True
+
+    def discard() -> None:
+        if not messagebox.askyesno("Descarta", "Vols descartar tots els canvis sense desar?", parent=parent_frame):
+            return
+        edited.clear()
+        wrong.clear()
+        show_status()
+        if shown:
+            show(shown[0])
+
+    def confirm_close() -> bool:
+        if not edited:
+            return True
+        if wrong:
+            return messagebox.askokcancel("Regles", "Hi ha regles per corregir, i no es poden desar. Vols tancar i perdre els canvis?",
+                                          parent=parent_frame)
+        answer = messagebox.askyesnocancel("Regles", f"Vols desar els canvis de les regles a {path}?", parent=parent_frame)
+        return False if answer is None else (save() if answer else True)
+
+    def on_select(_: tk.Event) -> None:
+        selection = tree.selection()
+        key = keys.get(selection[0]) if selection else None
+        if key is not None and [key] != shown:
+            show(key)
+
+    def recolour() -> None:
+        if shown:
+            show(shown[0])
+
+    ttk.Label(right, text="Tria un senyal per veure o canviar les seves regles.", bootstyle="secondary").pack(anchor="w", pady=20)
+    tree.bind("<<TreeviewSelect>>", on_select)
+    search.trace_add("write", populate)
+    theme_listeners.append(recolour)
+    closing_checks.append(confirm_close)
+    populate()
+    show_status()
+
+
 def create_app():
     dark = read_settings().get("theme") == "dark"
     root = ttk.Window(themename=THEME_BASES[DARK_THEME if dark else LIGHT_THEME][0], iconphoto=str(ICONS_DIR / "app.png"))
@@ -3242,6 +3666,8 @@ def create_app():
                 build_schema_choice(sub_frame, schema_path)
             if sub_title == "Aparença":
                 build_appearance(sub_frame)
+            if sub_title == "Editar fitxers":
+                build_rules(sub_frame, dict_signals, schema_path)
             if sub_title == "Temperatures":
                 build_temperatures(sub_frame, dict_signals)
             if sub_title == "Traces":

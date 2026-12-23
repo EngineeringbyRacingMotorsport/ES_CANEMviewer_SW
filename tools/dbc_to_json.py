@@ -21,8 +21,10 @@ from src.schema import (
     Message,
     Schema,
     Signal,
+    ViewerInfo,
     template_attribute_definitions,
 )
+from src.utils import read_text_file
 
 # Message attributes stored in their own fields
 MESSAGE_FIELD_ATTRIBUTES = {"VFrameFormat", "GenMsgCycleTime"}
@@ -125,12 +127,37 @@ def from_database(db: Database) -> Schema:
     )
 
 
+def keep_viewer(schema: Schema, out_path: str) -> None:
+    """Carries over what the DBC doesn't have, such as the limits, from the file
+    about to be replaced. Raises ValueError, before anything is written, if that
+    file can't be read or a signal's limits no longer fit it."""
+    if not Path(out_path).exists():
+        return
+    try:
+        old = Schema.model_validate_json(read_text_file(out_path))
+    except ValueError as err:
+        raise ValueError(f"{out_path} can't be read, so its limits would be lost. Fix or remove it first.\n{err}") from None
+    for message_name, message in old.Messages.items():
+        for name, signal in message.Signals.items():
+            if signal.Viewer == ViewerInfo():
+                continue
+            new = schema.Messages.get(message_name)
+            if new is None or name not in new.Signals:
+                warn(f"{message_name}.{name} is no longer in the DBC, its limits and categories are lost")
+                continue
+            try:
+                new.Signals[name] = Signal.model_validate({**new.Signals[name].model_dump(), "Viewer": signal.Viewer.model_dump()})
+            except ValueError as err:
+                raise ValueError(f"The limits of {message_name}.{name} no longer fit it, so nothing was written.\n{err}") from None
+
+
 def main(dbc_path: str, out_path: str) -> None:
     db = cantools.database.load_file(dbc_path, database_format="dbc", sort_signals=None)
     if not isinstance(db, Database):
         raise TypeError("Unsupported database type")
 
     schema = from_database(db)
+    keep_viewer(schema, out_path)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(schema.model_dump_json(indent=2, by_alias=True, exclude_defaults=True))
         f.write("\n")
