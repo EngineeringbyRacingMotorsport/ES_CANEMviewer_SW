@@ -338,6 +338,8 @@ class CanBusReceiver(_Receiver):
         # Every frame seen on the bus, and its bits without stuffing, for the bus load
         self.frames_seen = 0
         self.bits_seen = 0
+        self.errors_seen = 0  # error frames
+        self.ids_seen: set[tuple[int, bool]] = set()  # id, and whether it's extended
 
     @property
     def running(self) -> bool:
@@ -397,6 +399,9 @@ class CanBusReceiver(_Receiver):
         if not msg.is_error_frame:
             self.frames_seen += 1
             self.bits_seen += (67 if msg.is_extended_id else 47) + 8 * len(msg.data)
+            self.ids_seen.add((msg.arbitration_id, msg.is_extended_id))
+        else:
+            self.errors_seen += 1
         if msg.is_error_frame or msg.is_remote_frame:
             return
         if len(msg.data) > 8:
