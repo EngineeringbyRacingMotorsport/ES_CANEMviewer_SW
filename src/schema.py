@@ -1,4 +1,7 @@
+import json
 import sqlite3
+from .rules import OVERLAP, Domain, parse, problems
+from .userfile import write_json
 from .utils import quote_ident, read_text_file, unwrap
 from cantools.database import load_string
 from cantools.database.can import Database, Node
@@ -13,6 +16,8 @@ from cantools.database.can.formats.dbc import (
 )
 from cantools.database.conversion import BaseConversion
 from collections import OrderedDict
+from collections.abc import Mapping
+from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing import Annotated, Final, Literal
 
@@ -34,45 +39,31 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class LimitSet(_Model):
-    """Alarm thresholds in physical units; null disables a limit"""
-
-    CriticalLow: Number | None = None
-    WarningLow: Number | None = None
-    WarningHigh: Number | None = None
-    CriticalHigh: Number | None = None
-
-    @model_validator(mode="after")
-    def _check_order(self) -> "LimitSet":
-        limits = [
-            limit
-            for limit in (
-                self.CriticalLow,
-                self.WarningLow,
-                self.WarningHigh,
-                self.CriticalHigh,
-            )
-            if limit is not None
-        ]
-        if limits != sorted(limits):
-            raise ValueError(
-                "Limits must satisfy CriticalLow <= WarningLow <= WarningHigh <= CriticalHigh"
-            )
-        return self
+StateName = Literal["ok", "warning", "error"]
 
 
 class ModeLimits(_Model):
-    i: LimitSet | None = None
-    p: LimitSet | None = None
-    t: LimitSet | None = None
-    r: LimitSet | None = None
+    """State of the signal's values in each phase: condition (see rules.py) -> state"""
+
+    i: dict[str, StateName]
+    p: dict[str, StateName]
+    t: dict[str, StateName]
+    r: dict[str, StateName]
+
+    @model_validator(mode="after")
+    def _check_conditions(self) -> "ModeLimits":
+        if any(list(phase) != list(self.i) for phase in (self.p, self.t, self.r)):
+            raise ValueError("The four phases must have the same conditions, in the same order")
+        for text in self.i:
+            parse(text)
+        return self
 
 
 class ViewerInfo(_Model):
     """Data used by the viewer only, never written to the DBC"""
 
     Category: list[str] = Field(default_factory=list)
-    Limits: ModeLimits = Field(default_factory=ModeLimits)
+    Limits: ModeLimits | None = None
 
 
 class Signal(_Model):
@@ -101,6 +92,29 @@ class Signal(_Model):
         if minimum is not None and maximum is not None and minimum > maximum:
             raise ValueError("Minimum must not be greater than Maximum")
         return self
+
+    @model_validator(mode="after")
+    def _check_limits(self) -> "Signal":
+        """Every value the signal can take has a state"""
+        if self.Viewer.Limits is None:
+            return self
+        if self.Float:
+            raise ValueError("Limits can't be used on a Float signal")
+        conditions = list(self.Viewer.Limits.i)
+        if not conditions:
+            raise ValueError("Limits has no conditions")
+        found, missing = problems(conditions, self.domain())
+        # Rows that overlap are accepted: the first one counts
+        wrong = [f"{text}: {why}" for text, why in zip(conditions, found) if why and not why.startswith(OVERLAP)]
+        if wrong or missing:
+            raise ValueError("; ".join(wrong) or f"Limits has no state for {', '.join(missing)}")
+        return self
+
+    def domain(self) -> Domain:
+        """The values the signal can take, unless it's a Float"""
+        half = 1 << (self.Length - 1)
+        low, high = (-half, half - 1) if self.Signed else (0, 2 * half - 1)
+        return Domain(low, high, self.Factor, self.Offset)
 
     def default_range(self) -> tuple[Number, Number] | None:
         """Physical range covered by every raw value of the signal"""
@@ -214,6 +228,26 @@ def load(path: str) -> tuple[Schema, Database, sqlite3.Connection]:
     conn = _create_connection(schema)
     db = _create_database(schema)
     return (schema, db, conn)
+
+
+## Writes the limits of some signals, given by (message, signal), to the signals
+## file; None removes them. The rest of the file is kept as it is now on disk.
+## Raises OSError or ValueError, with nothing written, if it can't be done.
+def save_limits(path: str, limits: Mapping[tuple[str, str], ModeLimits | None]) -> None:
+    data = json.loads(read_text_file(path))
+    for (message, name), new in limits.items():
+        try:
+            signal = data["Messages"][message]["Signals"][name]
+        except (KeyError, TypeError):
+            raise ValueError(f"{path} ja no té el senyal {name}") from None
+        viewer = signal.pop("Viewer", {})
+        viewer.pop("Limits", None)
+        if new is not None:
+            viewer["Limits"] = new.model_dump()
+        if viewer:
+            signal["Viewer"] = viewer
+    Schema.model_validate(data)
+    write_json(Path(path), data)
 
 
 def get_all(
