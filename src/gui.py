@@ -308,17 +308,20 @@ def build_trafficlight(parent_frame, signals):
 
     def refresh() -> None:
         """Colours each signal by its state at the time shown, in that time's phase"""
+        if not parent_frame.winfo_ismapped():
+            return  # drawn when the page is shown
+        if "refresh" in node_view:
+            node_view["refresh"]()
+            return  # it covers the grid, which is refreshed when it closes
         phase = get_phase(view_time) or Phase.I
         c = ink()
         for message, message_labels in labels.items():
             states = get_latest_state(phase, message, view_time)
             for signal, label in message_labels.items():
                 state = states.get(signal)
-                label.configure(background=STATE_COLOURS[state[1]] if state else c["no_data"],
-                                foreground="black" if state else c["fg"])
+                set_look(label, background=STATE_COLOURS[state[1]] if state else c["no_data"],
+                         foreground="black" if state else c["fg"])
         refresh_values()
-        if "refresh" in node_view:
-            node_view["refresh"]()
 
     def open_node(node: str, selected: tuple[str, str] | None = None) -> None:
         if "close" in node_view:
@@ -331,6 +334,7 @@ def build_trafficlight(parent_frame, signals):
             node_view.pop("close")()
             node_view.pop("refresh")
             grid_view.pack(fill="both", expand=True)
+            refresh()
 
     # Clicking the "Traffic light" tab goes back to the grid
     notebook = parent_frame.master
@@ -358,14 +362,21 @@ def build_trafficlight(parent_frame, signals):
         for (message, name), label in value_labels.items():
             sample = get_last_samples(message, name, 1, view_time)
             if not sample:
-                label["text"] = "—"
+                set_look(label, text="—")
                 continue
             value = sample[0][1]
             unit = schema.Messages[message].Signals[name].Unit
-            label["text"] = f"{value if isinstance(value, int) else f'{value:.1f}'} {unit or ''}".strip()
+            set_look(label, text=f"{value if isinstance(value, int) else f'{value:.1f}'} {unit or ''}".strip())
 
-    refresh()
+    parent_frame.bind("<Map>", lambda _: refresh(), add="+")
     return refresh
+
+
+def set_look(widget: tk.Misc, **options: str) -> None:
+    """Configures only what differs from what the widget has: Tk repaints it even for the same value"""
+    changed = {name: value for name, value in options.items() if str(widget.cget(name)) != value}
+    if changed:
+        widget.configure(**changed)
 
 
 def clickable(widget: tk.Widget, command: Callable[[], None]) -> None:
@@ -422,7 +433,6 @@ def build_node_view(
         for column, text, width in (("#0", "Senyal", 170), ("value", "Valor", 120), ("unit", "Unitat", 60), ("age", "Fa (ms)", 70)):
             tree.heading(column, text=text, anchor="w")
             tree.column(column, width=px(width), stretch=False, anchor="w" if column == "#0" else "e")
-        colour_tags(tree)
         for signal in signals_in_message:
             tree.insert("", "end", iid=signal, text=signal, values=("—", schema.Messages[message].Signals[signal].Unit, "—"), tags=("none",))
         tree.pack(fill="x")
@@ -452,6 +462,10 @@ def build_node_view(
     ttk.Label(controls, text="valors").pack(side="left")
 
     graphed: list[tuple[str, str]] = []  # the selected (message, signal)
+    # What the graph, the tables' rows and their colours show now, to skip redrawing the same
+    drawn: list[tuple | None] = [None]
+    shown: dict[tuple[str, str], tuple] = {}
+    coloured: list[str | None] = [None]
 
     def select(message: str) -> None:
         tree = tables[message]
@@ -473,9 +487,13 @@ def build_node_view(
         except ValueError:
             limit = 200
         samples = get_last_samples(message, signal, limit, view_time)
+        newest = current_time()
+        wanted = (message, signal, newest, ink()["bg"], samples)
+        if wanted == drawn[0]:
+            return
+        drawn[0] = wanted
         line.set_data([t / 1000 for t, _ in samples], [v for _, v in samples])
         unit = schema.Messages[message].Signals[signal].Unit
-        newest = current_time()
         cursor.show([Entry(signal, value_text(schema.Messages[message].Signals[signal], unit), line)],
                     None if newest is None else newest / 1000)
         axes.set_title(signal)
@@ -489,8 +507,12 @@ def build_node_view(
     def refresh() -> None:
         phase = get_phase(view_time) or Phase.I
         newest = current_time()
+        background = ink()["bg"]
+        if coloured[0] != background:  # the first time, and after a change of theme
+            coloured[0] = background
+            for tree in tables.values():
+                colour_tags(tree)
         for message, tree in tables.items():
-            colour_tags(tree)  # every refresh, so it follows a change of theme
             signals = schema.Messages[message].Signals
             states = get_latest_state(phase, message, view_time)
             times = get_latest_times(message, view_time)
@@ -498,9 +520,12 @@ def build_node_view(
                 unit = signals[signal].Unit
                 if signal in states and newest is not None:
                     value, state = states[signal]
-                    tree.item(signal, values=(format_value(signals[signal], value), unit, newest - times[signal]), tags=(state.name,))
+                    row = (format_value(signals[signal], value), unit, newest - times[signal]), (state.name,)
                 else:
-                    tree.item(signal, values=("—", unit, "—"), tags=("none",))
+                    row = ("—", unit, "—"), ("none",)
+                if shown.get((message, signal)) != row:
+                    shown[message, signal] = row
+                    tree.item(signal, values=row[0], tags=row[1])
         draw()
 
     if selected is None and messages:
@@ -1081,19 +1106,20 @@ def build_timeline(parent_frame) -> None:
         """Puts the cursor, the time and the buttons where playback is"""
         active = source.kind == "Datalogger" and view_time is not None
         for widget in (start_button, play_button, entry):
-            widget.configure(state="normal" if active else "disabled")
-        speed.configure(state="readonly" if active else "disabled")
-        play_button.configure(text="⏸" if playback.playing else "▶")
-        speed.set(playback.speed_text)
+            set_look(widget, state="normal" if active else "disabled")
+        set_look(speed, state="readonly" if active else "disabled")
+        set_look(play_button, text="⏸" if playback.playing else "▶")
+        if speed.get() != playback.speed_text:
+            speed.set(playback.speed_text)
         if not active:
             box.itemconfigure("cursor", state="hidden")
-            total["text"] = "/ --:--.-"
+            set_look(total, text="/ --:--.-")
             entry.delete(0, "end")
             return
         x = x_of(view_time)
         box.coords("cursor", x, 0, x, TIMELINE_HEIGHT)
         box.itemconfigure("cursor", state="normal")
-        total["text"] = f"/ {format_time(source.end - source.start)}"
+        set_look(total, text=f"/ {format_time(source.end - source.start)}")
         # Not while the user is typing a time in it (Tk's own focus query, as for the search box)
         if entry.tk.call("focus") != str(entry):
             entry.delete(0, "end")
@@ -2108,13 +2134,14 @@ def build_bottom_bar(parent_frame) -> Callable[[], None]:
                 while now - samples[0][0] > 1.0:
                     samples.pop(0)
                 highest[0] = max(highest[0], bus_load(samples) or 0.0)
-            bus["text"] = bus_text(samples, highest[0])
+            set_look(bus, text=bus_text(samples, highest[0]))
 
         current = get_phase(view_time)
         c = ink()  # read every refresh, so a change of theme shows at once
         for phase, square in squares.items():
             on = phase == current
-            square.configure(
+            set_look(
+                square,
                 background=PHASE_COLOURS[phase] if on else c["off"],
                 foreground="black" if on else c["off_text"],
                 relief="solid" if on else "ridge",
@@ -2124,7 +2151,7 @@ def build_bottom_bar(parent_frame) -> Callable[[], None]:
         flash[0] = not flash[0]
         colour = tsal_colour(bool(green and green[0][1] == 1), bool(red and red[0][1] == 1), flash[0])
         lit = colour != TSAL_COLOURS["off"]
-        tsal.configure(background=colour if lit else c["off"], foreground="black" if lit else c["off_text"])
+        set_look(tsal, background=colour if lit else c["off"], foreground="black" if lit else c["off_text"])
 
     source.listeners.append(show_mode)
     show_mode()
@@ -2911,13 +2938,13 @@ def build_traces(parent_frame) -> Callable[[], None]:
     def show_status(frames: Frames | None) -> None:
         live = frames is not None and frames.live
         for button in (pause_button, clear_button, record_button):
-            button.configure(state="normal" if live else "disabled")
-        mark_button.configure(state="normal" if frames is not None else "disabled")
+            set_look(button, state="normal" if live else "disabled")
+        set_look(mark_button, state="normal" if frames is not None else "disabled")
         columns = ROW_COLUMNS if mode.get() == "id" else FRAME_COLUMNS
         filtered = filters[0].active(columns)
-        unfilter_button.configure(state="normal" if any(var.get() for var in texts.values()) else "disabled")
+        set_look(unfilter_button, state="normal" if any(var.get() for var in texts.values()) else "disabled")
         recording = live and frames.recording
-        record_button["text"] = "■ Atura" if recording else "● Grava"
+        set_look(record_button, text="■ Atura" if recording else "● Grava")
         if frames is None:
             status.configure(text="", bootstyle="default")
             warning["text"] = ""
@@ -2936,8 +2963,8 @@ def build_traces(parent_frame) -> Callable[[], None]:
         errors = [error for error in (frames.record_error, source.marks and source.marks.error) if error]
         status.configure(text=" · ".join(parts + errors), bootstyle="danger" if errors else "default")
         wrong = sum(expected_length(dbc[0], row.id, row.flags, row.dlc) is not None for row in now_shown["rows"].values())
-        warning["text"] = "" if not wrong else (
-            "1 missatge no té la llargada del .dbc" if wrong == 1 else f"{wrong} missatges no tenen la llargada del .dbc")
+        set_look(warning, text="" if not wrong else (
+            "1 missatge no té la llargada del .dbc" if wrong == 1 else f"{wrong} missatges no tenen la llargada del .dbc"))
 
     def refresh() -> None:
         usable = traces_usable()
@@ -2946,7 +2973,9 @@ def build_traces(parent_frame) -> Callable[[], None]:
             frames.collect()  # always, so a hidden tab doesn't pile them up
         if not usable and notebook.select() == str(parent_frame):
             notebook.select(0)
-        notebook.tab(parent_frame, state="normal" if usable else "disabled")
+        tab_state = "normal" if usable else "disabled"
+        if str(notebook.tab(parent_frame, "state")) != tab_state:  # set, it lays out the whole notebook
+            notebook.tab(parent_frame, state=tab_state)
         if frames is not None and frames.recording and frames.record_zero is not None:
             source.marks.set_zero(round(frames.record_zero * 1000))
         elif frames is not None and frames.live and source.marks.file is not None:
@@ -3126,6 +3155,8 @@ def build_sdc(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callabl
 
     def refresh() -> None:
         """The latest value of each point and relay at the time shown"""
+        if not parent_frame.winfo_ismapped():
+            return  # drawn when the page is shown
         phase = get_phase(view_time) or Phase.I
         messages = {message for _, message in points.values()} | ({SDC_RELAY_MESSAGE} if has_relays else set())
         values = {name: value for message in messages for name, (value, _) in get_latest_state(phase, message, view_time).items()}
@@ -3139,7 +3170,7 @@ def build_sdc(parent_frame, signals: dict[str, dict[str, list[str]]]) -> Callabl
     box.bind("<B1-Motion>", motion)
     box.bind("<ButtonRelease-1>", release)
     theme_listeners.append(draw)
-    refresh()
+    parent_frame.bind("<Map>", lambda _: refresh(), add="+")
     return refresh
 
 
