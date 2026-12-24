@@ -520,21 +520,81 @@
           "Length": 1,
           "Receivers": [
             "FrontECU"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "FpSDCbots": {
           "StartBit": 9,
           "Length": 1,
           "Receivers": [
             "FrontECU"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "FpSDCcsdb": {
           "StartBit": 10,
           "Length": 1,
           "Receivers": [
             "FrontECU"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "FpERRapps": {
           "StartBit": 11,
@@ -606,28 +666,108 @@
           "Length": 1,
           "Receivers": [
             "RearECU"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "RpSDCtsms": {
           "StartBit": 1,
           "Length": 1,
           "Receivers": [
             "RearECU"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "RpSDClsdb": {
           "StartBit": 3,
           "Length": 1,
           "Receivers": [
             "RearECU"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "RpSDCrsdb": {
           "StartBit": 2,
           "Length": 1,
           "Receivers": [
             "RearECU"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "RpSTAbrkledR": {
           "StartBit": 4,
@@ -898,7 +1038,27 @@
           "Length": 1,
           "Receivers": [
             "HVAB"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "ok",
+                "= 1": "error"
+              },
+              "p": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "ApSHU": {
           "StartBit": 8,
@@ -953,14 +1113,54 @@
           "Length": 1,
           "Receivers": [
             "HVDB"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "DpSDC": {
           "StartBit": 8,
           "Length": 1,
           "Receivers": [
             "HVDB"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "DpTHRhv": {
           "StartBit": 9,
@@ -981,14 +1181,54 @@
           "Length": 1,
           "Receivers": [
             "HVDB"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "DpSDCintlck2": {
           "StartBit": 12,
           "Length": 1,
           "Receivers": [
             "HVDB"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "BpSHU": {
           "StartBit": 16,
@@ -1147,14 +1387,54 @@
           "Length": 1,
           "Receivers": [
             "SDC"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "SpSDCimd": {
           "StartBit": 6,
           "Length": 1,
           "Receivers": [
             "SDC"
-          ]
+          ],
+          "Viewer": {
+            "Limits": {
+              "i": {
+                "= 0": "warning",
+                "= 1": "ok"
+              },
+              "p": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "t": {
+                "= 0": "error",
+                "= 1": "ok"
+              },
+              "r": {
+                "= 0": "error",
+                "= 1": "ok"
+              }
+            }
+          }
         },
         "SpSHU": {
           "StartBit": 8,
